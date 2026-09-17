@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+
+# Python tool caches
+__pycache__/
+*.pyc
+
+# Local Claude Code session settings (machine-specific permissions)
+.claude/
+
+# Arduino/PlatformIO build output, if ever built in-tree
+build/
+.pio/
