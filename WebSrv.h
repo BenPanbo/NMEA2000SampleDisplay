@@ -31,6 +31,14 @@
 #include "Cloud.h"
 #include "Net.h"
 #include "AutoLog.h"
+#include <N2kDeviceList.h>
+
+// Set by the .ino once the device list exists (it is created on the n2k task
+// after Open()). Reading it from here crosses tasks; the fields served are
+// the product-information strings, which are written once when a device
+// answers 126996 and stable after - the same precedent the naming screen has
+// relied on all along.
+inline tN2kDeviceList* g_webDevList = nullptr;
 
 inline WebServer server(80);
 
@@ -148,6 +156,71 @@ static void handleDelete() {
   sendOk();
 }
 
+// ── the bus device list ─────────────────────────────────────────────────────
+static void handleDevices() {
+  JsonDocument d;
+  JsonArray arr = d["devices"].to<JsonArray>();
+  if (g_webDevList) {
+    for (int sa = 0; sa < 254; sa++) {
+      const tNMEA2000::tDevice* dev = g_webDevList->FindDeviceBySource(sa);
+      if (!dev) continue;
+      JsonObject o = arr.add<JsonObject>();
+      o["sa"] = sa;
+      o["model"] = dev->GetModelID();
+      o["serial"] = dev->GetModelSerialCode();
+      o["sw"] = dev->GetSwCode();
+      o["mfr"] = dev->GetManufacturerCode();
+      o["mfrInfo"] = dev->GetManufacturerInformation();
+      o["product"] = dev->GetProductCode();
+      o["function"] = dev->GetDeviceFunction();
+      o["class"] = dev->GetDeviceClass();
+    }
+  }
+  sendJson(d);
+}
+
+// ── what the repository holds ───────────────────────────────────────────────
+// Proxies the server's own list through the one HTTPS connection. Fetched on
+// demand (a button), not polled: every call is a TLS round trip and ~40 KB of
+// heap while it runs.
+static void handleCloudList() {
+  if (!cloudConfigured()) { sendErr(409, "repository not configured"); return; }
+  int n = cloudList(s_listBuf, CLOUD_LIST_BYTES);   // Cloud.h's PSRAM buffer
+  if (n < 0) { sendErr(502, g_cloud.err); return; }
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", (const char*)s_listBuf);
+  g_netActivityMs = millis();
+}
+
+// ── settings: the cloud repository ──────────────────────────────────────────
+// The token is write-only: the GET reports whether one is set, never its
+// value. A boat's web page gets read over marina WiFi by whoever is curious,
+// and a bearer token in a GET response is a bearer token in their browser
+// cache. Saving with the token field empty keeps the stored one.
+static void handleSettingsGet() {
+  JsonDocument d;
+  d["cloudUrl"] = g_settings.cloudUrl;
+  d["cloudNote"] = g_settings.cloudNote;
+  d["tokenSet"] = g_settings.cloudToken[0] != 0;
+  d["cloudDelete"] = g_settings.cloudDelete;
+  d["autoRec"] = g_settings.autoRec;
+  d["autoKn10"] = g_settings.autoKn10;
+  d["autoStopMin"] = g_settings.autoStopMin;
+  sendJson(d);
+}
+static void handleSettingsPost() {
+  if (server.hasArg("cloudUrl"))
+    strlcpy(g_settings.cloudUrl, server.arg("cloudUrl").c_str(), sizeof(g_settings.cloudUrl));
+  if (server.hasArg("cloudNote"))
+    strlcpy(g_settings.cloudNote, server.arg("cloudNote").c_str(), sizeof(g_settings.cloudNote));
+  if (server.hasArg("cloudToken") && server.arg("cloudToken").length())
+    strlcpy(g_settings.cloudToken, server.arg("cloudToken").c_str(), sizeof(g_settings.cloudToken));
+  if (server.hasArg("cloudDelete"))
+    g_settings.cloudDelete = server.arg("cloudDelete") == "1";
+  settingsSave();
+  handleSettingsGet();               // echo the result so the page can redraw
+}
+
 // ── manual record ───────────────────────────────────────────────────────────
 static void handleRecStart() {
   if (recStart()) sendOk();
@@ -202,12 +275,24 @@ input,button{font-size:1em;padding:6px}
 </style></head><body>
 <h1>NMEA 2000 Display</h1>
 <pre id=st>loading...</pre>
-<h2>Recordings</h2><table id=files></table>
+<h2>Recording</h2>
+<p><button id=recbtn onclick=recToggle()>Record</button> <span id=recmsg></span></p>
+<h2>Recordings on the card</h2><table id=files></table>
+<h2>In the repository <button onclick=cloudls()>refresh</button></h2>
+<table id=cloudfiles><tr><td>press refresh to query the repository</td></tr></table>
+<h2>Bus devices</h2><table id=devs></table>
+<h2>Cloud repository</h2>
+<form id=cfg>
+<p><label>Base URL<br><input name=cloudUrl size=42 placeholder="https://.../recordings/api"></label></p>
+<p><label>Token<br><input name=cloudToken type=password size=42 placeholder="(unchanged)"></label></p>
+<p><label>Note on uploads<br><input name=cloudNote size=30 placeholder="boat name"></label>
+<label> <input name=cloudDelete type=checkbox value=1> delete local copy after upload</label></p>
+<button>Save</button> <span id=cfgmsg></span></form>
 <h2>Firmware update</h2>
 <form id=ota><input type=file name=fw accept=".bin" required>
 <button>Install</button></form><pre id=otamsg></pre>
 <script>
-async function st(){try{const r=await(await fetch('/api/status')).json();
+async function st(){try{const r=await(await fetch('/api/status')).json();stRec(r);
 document.getElementById('st').textContent=
  r.fw+'  up '+Math.floor(r.uptimeS/3600)+'h'+Math.floor(r.uptimeS%3600/60)+'m\n'
  +'CAN '+r.can.state+' '+r.can.rxFps+' fps, '+r.can.loadPct+'% load\n'
@@ -221,10 +306,11 @@ document.getElementById('st').textContent=
 }catch(e){}}
 async function files(){try{const r=await(await fetch('/api/files')).json();
 const t=document.getElementById('files');
-t.innerHTML='<tr><th>name</th><th>size</th><th>frames</th><th></th></tr>'+
-r.files.map(f=>'<tr><td>'+f.name+(f.cloudId?' &#9729;':'')+'</td><td>'+(f.size>>10)+' KB</td><td>'+f.frames+
+t.innerHTML='<tr><th>name</th><th>size</th><th>frames</th><th>status</th><th></th></tr>'+
+r.files.map(f=>'<tr><td>'+f.name+'</td><td>'+(f.size>>10)+' KB</td><td>'+f.frames+
+'</td><td>'+(f.recording?'recording':f.cloudId?'&#10003; uploaded':'pending')+
 '</td><td><a href="/api/files/download?name='+encodeURIComponent(f.name)+'">get</a> '+
-(f.recording?'(recording)':'<a href=# onclick="del(\''+f.name+'\');return false">del</a>')+'</td></tr>').join('');
+(f.recording?'':'<a href=# onclick="del(\''+f.name+'\');return false">del</a>')+'</td></tr>').join('');
 }catch(e){}}
 async function del(n){if(!confirm('Delete '+n+'?'))return;
 await fetch('/api/files/delete?name='+encodeURIComponent(n),{method:'POST'});files();}
@@ -234,7 +320,45 @@ const fd=new FormData(ev.target);
 try{const r=await(await fetch('/api/ota',{method:'POST',body:fd})).json();
 m.textContent=r.ok?'installed - rebooting':'failed: '+r.error;
 m.className=r.ok?'':'err';}catch(e){m.textContent='upload failed';m.className='err';}});
-st();files();setInterval(st,2000);setInterval(files,15000);
+async function cfg(){try{const r=await(await fetch('/api/settings')).json();
+const f=document.getElementById('cfg');
+f.cloudUrl.value=r.cloudUrl;f.cloudNote.value=r.cloudNote;
+f.cloudDelete.checked=r.cloudDelete;
+f.cloudToken.placeholder=r.tokenSet?'(set - leave empty to keep)':'(not set)';
+}catch(e){}}
+document.getElementById('cfg').addEventListener('submit',async ev=>{ev.preventDefault();
+const f=ev.target,m=document.getElementById('cfgmsg');
+const b=new URLSearchParams();
+b.set('cloudUrl',f.cloudUrl.value);b.set('cloudNote',f.cloudNote.value);
+b.set('cloudDelete',f.cloudDelete.checked?'1':'0');
+if(f.cloudToken.value)b.set('cloudToken',f.cloudToken.value);
+const r=await(await fetch('/api/settings',{method:'POST',body:b})).json();
+m.textContent=r.tokenSet?'saved':'saved (no token yet)';f.cloudToken.value='';cfg();});
+let recActive=false;
+async function recToggle(){const m=document.getElementById('recmsg');
+m.textContent=recActive?'stopping (drains the writer)...':'starting...';
+const r=await(await fetch(recActive?'/api/record/stop':'/api/record/start',{method:'POST'})).json();
+m.textContent=r.error||'';st();files();}
+function stRec(r){recActive=r.rec.active;
+document.getElementById('recbtn').textContent=recActive?'Stop recording':'Record';}
+async function devs(){try{const r=await(await fetch('/api/devices')).json();
+const t=document.getElementById('devs');
+t.innerHTML='<tr><th>SA</th><th>model</th><th>serial</th><th>sw</th><th>mfr</th></tr>'+
+r.devices.map(d=>'<tr><td>'+d.sa+'</td><td>'+(d.model||'?')+'</td><td>'+(d.serial||'')+
+'</td><td>'+(d.sw||'')+'</td><td>'+d.mfr+'</td></tr>').join('');
+}catch(e){}}
+async function cloudls(){const t=document.getElementById('cloudfiles');
+t.innerHTML='<tr><td>querying...</td></tr>';
+try{const q=await fetch('/api/cloud/list');const r=await q.json();
+if(!q.ok){t.innerHTML='<tr><td class=err>'+(r.error||'failed')+'</td></tr>';return;}
+const a=Array.isArray(r)?r:(r.recordings||[]);
+t.innerHTML='<tr><th>name</th><th>size</th><th>frames</th><th>note</th></tr>'+
+a.map(f=>'<tr><td>'+(f.name||f.id||'?')+'</td><td>'+(f.size?(f.size>>10)+' KB':'')+
+'</td><td>'+(f.frames||'')+'</td><td>'+(f.note||'')+'</td></tr>').join('')
+||'<tr><td>repository is empty</td></tr>';
+}catch(e){t.innerHTML='<tr><td class=err>query failed</td></tr>';}}
+st();files();cfg();devs();
+setInterval(st,2000);setInterval(files,15000);setInterval(devs,15000);
 </script></body></html>)html";
 
 // ── wiring ──────────────────────────────────────────────────────────────────
@@ -248,6 +372,10 @@ inline void webBegin() {
   server.on("/api/files", HTTP_GET, handleFiles);
   server.on("/api/files/download", HTTP_GET, handleDownload);
   server.on("/api/files/delete", HTTP_POST, handleDelete);
+  server.on("/api/devices", HTTP_GET, handleDevices);
+  server.on("/api/cloud/list", HTTP_GET, handleCloudList);
+  server.on("/api/settings", HTTP_GET, handleSettingsGet);
+  server.on("/api/settings", HTTP_POST, handleSettingsPost);
   server.on("/api/record/start", HTTP_POST, handleRecStart);
   server.on("/api/record/stop", HTTP_POST, handleRecStop);
   server.on("/api/ota", HTTP_POST, handleOtaDone, handleOtaData);

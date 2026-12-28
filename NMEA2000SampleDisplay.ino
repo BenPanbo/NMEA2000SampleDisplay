@@ -405,6 +405,7 @@ static void n2kTask(void*) {
   // The device list is a tMsgHandler and must be attached before Open().
   g_devList = new tN2kDeviceList(&g_n2k);
   g_deviceList = g_devList;
+  g_webDevList = g_devList;          // the web page's Devices table
   busGetBusOffCount = []() -> uint32_t { return g_n2k.busOffCount(); };
 
   if (!g_n2k.Open()) {
