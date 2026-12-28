@@ -850,6 +850,9 @@ void setup() {
   dayLoad();
   tankTripLoad();
   devNamesLoad();
+  configLoad();                      // the touch Settings screen's copy of the WiFi
+                                     // creds - the gateway reads "net" itself, but
+                                     // without this the screen LOOKS unconfigured
   settingsLoad();                    // gateway settings; WiFi creds shared with "net"
   netBegin();                        // STA with AP fallback + mDNS; NTP on connect
 
