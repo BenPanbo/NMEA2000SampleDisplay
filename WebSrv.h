@@ -326,7 +326,7 @@ document.getElementById('st').textContent=
  +(r.cloud.chunks?' '+r.cloud.chunk+'/'+r.cloud.chunks:'')
  +'  waiting to upload: '+r.cloud.pendingParts+'  uploaded this boot: '+r.cloud.uploads
  +(r.cloud.err?'\nCloud error: '+r.cloud.err:'')+'\n'
- +'Card '+r.fs.usedMB+'/'+r.fs.totalMB+' MB   WiFi '+(r.net.sta?r.net.ip+' ('+r.net.rssi+' dBm)':'AP mode');
+ +'Card '+(r.fs.totalMB-r.fs.usedMB)+' MB free of '+r.fs.totalMB+' MB   WiFi '+(r.net.sta?r.net.ip+' ('+r.net.rssi+' dBm)':'AP mode');
 }catch(e){}}
 async function files(){try{const r=await(await fetch('/api/files')).json();
 const t=document.getElementById('files');
