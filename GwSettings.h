@@ -48,9 +48,20 @@ struct Settings {
 inline Settings g_settings;
 
 inline void settingsLoad() {
-  Preferences p;
-  if (!p.begin("clpb", true)) return;          // namespace absent on first boot: keep defaults
   Settings& s = g_settings;
+  // The WiFi credentials come from the display's "net" namespace and must
+  // load UNCONDITIONALLY. The first build of the merge read them after the
+  // clpb early-return below - so on the very first boot, when clpb did not
+  // exist yet, the display came up AP-only with the boat's WiFi sitting
+  // right there in NVS. Found at the helm, not on the bench.
+  { Preferences n;
+    if (n.begin("net", true)) {
+      n.getString("ssid", s.staSsid, sizeof(s.staSsid));
+      n.getString("pass", s.staPass, sizeof(s.staPass));
+      n.end();
+    } }
+  Preferences p;
+  if (!p.begin("clpb", true)) return;          // namespace absent on first boot: keep the defaults
   s.kbps     = p.getUInt("kbps", s.kbps);
   s.canMode  = p.getUChar("canMode", p.getBool("silent", false) ? 1 : 0);
   if (s.canMode > 2) s.canMode = 0;
@@ -82,13 +93,6 @@ inline void settingsLoad() {
   s.nmeaMask = p.getUShort("nmeaMask", s.nmeaMask);
   s.cogMin10 = p.getUShort("cogMin10", s.cogMin10);
   p.end();
-  // WiFi credentials live in the display's "net" namespace - see the header.
-  { Preferences n;
-    if (n.begin("net", true)) {
-      n.getString("ssid", s.staSsid, sizeof(s.staSsid));
-      n.getString("pass", s.staPass, sizeof(s.staPass));
-      n.end();
-    } }
   if (!s.hostname[0]) strlcpy(s.hostname, "n2kdisplay", sizeof(s.hostname));
   if (!s.apSsid[0])   strlcpy(s.apSsid, "N2KDisplay", sizeof(s.apSsid));
   if (!s.recPrefix[0]) strlcpy(s.recPrefix, "rec", sizeof(s.recPrefix));
