@@ -249,6 +249,13 @@ inline bool engineOnEdge(EngineOnEdge& e, float rpm, uint32_t nowMs,
   return false;
 }
 
+// The wall-clock second the current recording part should close at: the next
+// top of the hour. Pure so the host tests can pin the boundary arithmetic -
+// an off-by-one here silently merges two hours into one upload.
+inline uint32_t nextHourEpoch(uint32_t epoch) {
+  return epoch - (epoch % 3600u) + 3600u;
+}
+
 // Build YYYYMMDD from a broken-down local date. Kept here so the host tests can
 // exercise rollover without pulling in <time.h> behaviour.
 inline uint32_t tripDateKey(int year, int month, int day) {

@@ -223,6 +223,35 @@ other instruments produce. Carry paper.
 
 ---
 
+## Recording, upload and OTA (the gateway half)
+
+The display carries the recorder/cloud/web stack from CANLogger-Playback
+(same author, same settings dialect). What runs today:
+
+- **Automatic trip recording.** Underway (SOG at or above 2 kn held 30 s, or
+  optionally an engine) starts a `.CAN` recording (YDVR format) under `/rec`
+  on the microSD. **Parts close at the top of each wall-clock hour** and the
+  cloud task uploads each closed part immediately, oldest first - a long
+  passage is on its way to the repository while the boat is still moving.
+  **Three minutes stopped closes the recording** and ships the final part.
+- **Web page** at `http://n2kdisplay.local/` (STA with AP fallback
+  `N2KDisplay`/`n2kdisplay`): live status, the recordings list with download
+  and delete, manual record, reboot, and **OTA firmware upload** - export the
+  `.bin` from the IDE and install it from any browser. OTA is refused while a
+  recording runs.
+- **One CAN driver.** `CanBus.h` owns the TWAI peripheral; the NMEA2000
+  library rides on it through the slimmed `N2kTwai.h` adapter, and the
+  recorder taps the same frame fan-out. The old raw candump capture is gone
+  (the `.CAN` recording is that log, done better); the decoded CSV log stays.
+- **Not ported yet, deliberately:** the replay player, raw-link WiFi CAN
+  streaming, NMEA 0183 server, YD device config, and the full web app. The
+  player in particular stays out until it has a bench-mode interlock - this
+  unit lives on a live backbone, and playback transmits.
+
+Unlike the DIN-rail box, this unit **never restarts itself over a dead
+network** - the watchdog cycles WiFi and gives up, because it is also the
+chartplotter.
+
 ## Alarms
 
 Depth (shallow/deep), anchor drag, engine overheat, low oil pressure, low

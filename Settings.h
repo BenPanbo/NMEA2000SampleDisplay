@@ -58,12 +58,20 @@ inline void s_populateScan() {
 
 inline void s_onScan(lv_event_t*)   { s_populateScan(); }
 
+// The gateway (Net.h) keeps its own copy of the credentials and reconnects on
+// its own schedule; without this hook a touch-screen change would be fought
+// by netTick retrying the OLD network every 30 seconds.
+inline void (*settingsOnWifiChanged)(const char* ssid, const char* pass) = nullptr;
+
 inline void s_onConnect(lv_event_t*) {
   char ssid[64]; lv_dropdown_get_selected_str(s_ssid, ssid, sizeof(ssid));
   const char* pass = lv_textarea_get_text(s_pass);
   lv_label_set_text(s_stat, "Connecting...");
   bool ok = wifiApply(String(ssid), String(pass));
-  if (ok) { cfg.wifiSsid = ssid; cfg.wifiPass = pass; configSave(); }
+  if (ok) {
+    cfg.wifiSsid = ssid; cfg.wifiPass = pass; configSave();
+    if (settingsOnWifiChanged) settingsOnWifiChanged(ssid, pass);
+  }
   s_refreshStatus();
 }
 

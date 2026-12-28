@@ -65,6 +65,13 @@
 #include "N2kLogger.h"
 #include "N2kState.h"
 #include "N2kTwai.h"
+// ── the gateway half, ported from CANLogger-Playback ────────────────────────
+#include "GwSettings.h"
+#include "Storage.h"
+#include "Recorder.h"
+#include "Net.h"
+#include "AutoLog.h"
+#include "WebSrv.h"
 #include "NamesScreen.h"
 #include "NavTab.h"
 #include "RtcClock.h"
@@ -93,6 +100,25 @@ static const uint8_t  N2K_DEVICE_CLASS      = 120;    // Display
 static const uint8_t  N2K_INDUSTRY_GROUP    = 4;      // Marine
 
 static tNMEA2000_twai  g_n2k;
+
+// Cross-module liveness for the network watchdog (GwConfig.h), and a note
+// that survives a deliberate soft reset to say why it happened.
+volatile uint32_t g_netActivityMs = 0;
+RTC_NOINIT_ATTR char g_softResetNote[48];
+
+// uiTick decodes these; loop()'s 1 Hz block feeds them to the underway
+// detector. Plain volatiles: single writer, single reader, torn floats
+// impossible on this core (32-bit aligned stores).
+static volatile float g_autoSogMs   = NAN;
+static volatile bool  g_autoEngineOn = false;
+
+// Every frame that crosses the controller, either direction, fans out from
+// here: into the NMEA2000 library's queue (the display's decode) and into the
+// recorder's ring. Runs on the CAN rx task - nothing in it may block.
+static void onCanFrame(const CanFrame& f) {
+  g_n2k.feed(f);
+  recPush(f);
+}
 static tN2kDeviceList* g_devList = nullptr;
 
 // ── shared UI state ─────────────────────────────────────────────────────────
@@ -387,7 +413,7 @@ static void n2kTask(void*) {
 
   for (;;) {
     g_n2k.ParseMessages();
-    g_n2k.poll();                      // bus-off detection and recovery
+    // No poll() anymore: CanBus's rx task owns bus-off detection and recovery.
 
     // Track our claimed source address and the raw frame count for the
     // diagnostics screen. Written here, read by the UI - word-sized, and the
@@ -491,6 +517,12 @@ static void uiTick(lv_timer_t*) {
     if (g_trkOpen)
       trackRecordPoint(s.nav.lat.get(now, TTL_FAST),
                        s.nav.lon.get(now, TTL_FAST), sog, now);
+
+    // Hand the underway detector its two numbers. It runs from loop(), not
+    // here: stopping a recording blocks while the writer drains (up to ~3 s
+    // worst case), and this is the LVGL thread.
+    g_autoSogMs = sog;
+    g_autoEngineOn = !isnan(rpm) && rpm > 300.0f;
 
     // Periodic day save, so an unexpected power cut costs minutes, not the day.
     static uint32_t lastDaySave = 0;
@@ -817,7 +849,8 @@ void setup() {
   dayLoad();
   tankTripLoad();
   devNamesLoad();
-  configBootConnect();               // NVS WiFi + connect, purely so NTP can run
+  settingsLoad();                    // gateway settings; WiFi creds shared with "net"
+  netBegin();                        // STA with AP fallback + mDNS; NTP on connect
 
   setupDisplay();
 
@@ -857,6 +890,13 @@ void setup() {
   tb_units   = &g_units;
   g_trackScr = trackBrowserCreate();
   namesOnChanged = []() { devNamesSave(); };
+  // Touch-screen WiFi change: keep the gateway's copy current so netTick does
+  // not keep retrying the old network. wifiApply() already connected, so no
+  // netApply() here - just stop the two copies disagreeing.
+  settingsOnWifiChanged = [](const char* ssid, const char* pass) {
+    strlcpy(g_settings.staSsid, ssid, sizeof(g_settings.staSsid));
+    strlcpy(g_settings.staPass, pass, sizeof(g_settings.staPass));
+  };
   effOnTankReset = []() {
     time_t tt = time(nullptr);
     fuelTripReset(g_effTank, tt > 1600000000 ? (uint32_t)tt : 0);
@@ -913,16 +953,31 @@ void setup() {
                 (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap(),
                 (unsigned)ESP.getFreePsram());
 
-  // N2K first, so the bus starts filling while the card spins up.
+  // The CAN driver first - CanBus owns it now, and both the n2k task and the
+  // recorder are its clients through the frame fan-out above.
+  g_canRxHook = onCanFrame;
+  g_canTxHook = onCanFrame;
+  canBegin(250, 0);                  // NMEA 2000: 250 kbit/s, NORMAL mode
+
+  // N2K next, so the bus starts filling while the card spins up.
   xTaskCreatePinnedToCore(n2kTask, "n2k", 8192, NULL, 5, NULL, 0);
+
+  webBegin();                        // status, recordings, OTA - needs no card
 
   // microSD last: non-fatal, and a bad card must not stall boot.
   { auto* exp = g_board->getIO_Expander()->getBase();
     exp->digitalWrite(SD_CS_EXIO, LOW);         // EXIO4 low = card selected
     if (loggerBegin()) {
-      g_n2k.setFrameObserver(loggerRawFrame);   // raw capture taps the RX path
+      // The old raw candump capture is gone: the recorder writes .CAN files
+      // (YDVR format, replayable, uploadable), which is that log, done better.
+      // The decoded CSV log stays - different question, different file.
       chartAutoLoad(NAN, NAN);                  // no fix yet: load whatever is there
       if (ch_status) lv_label_set_text(ch_status, g_chartStatus);
+
+      storageBegin();                 // /rec and /meta on the card
+      recorderBegin();                // PSRAM ring + writer task
+      cloudBegin();                   // uploads closed trip parts as they appear
+      storageStartMetaTask();
 
       // Restore the saved base mode now that the card is up - a raster mode
       // needs the tile cache, and asking for it before the card mounts would
@@ -946,7 +1001,20 @@ void setup() {
 }
 
 void loop() {
-  static uint32_t t = 0, r = 0;
+  static uint32_t t = 0, r = 0, g = 0;
+
+  webHandle();                         // HTTP + pending reboot
+
+  // 1 Hz gateway housekeeping: CAN stats windows, recorder rates, network
+  // state machine. The underway detector ticks from uiTick, where the decoded
+  // SOG and RPM already live.
+  if (millis() - g >= 1000) {
+    g = millis();
+    canTick();
+    recTick();
+    netTick();
+    autoTick(g_autoSogMs, g_autoEngineOn);
+  }
 
   // CSV logging lives here, not in uiTick: loop() runs at priority 1 on the
   // same core as the LVGL task at priority 2, so a slow SD write gets preempted

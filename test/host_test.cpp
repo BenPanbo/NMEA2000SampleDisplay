@@ -864,6 +864,17 @@ static void test_devnames() {
     isNan(t[0].levelPct.get(now, TTL_SLOW),
           "reclaimed tank slot does not inherit the old level"); }
 
+  // ── recording part boundaries ────────────────────────────────────────────
+  // Trip parts close at the top of each wall-clock hour so they upload while
+  // the boat is still moving.
+  // 1766930400 = 490814 * 3600, an actual top of hour (computed, not assumed:
+  // the first version of this test used a plausible-looking epoch that was
+  // 20 minutes past the hour, and failed against a correct function).
+  { eq(nextHourEpoch(1766930400), 1766934000, "a part opened exactly on the hour runs the full hour");
+    eq(nextHourEpoch(1766930401), 1766934000, "one second past the hour still closes at the next");
+    eq(nextHourEpoch(1766933999), 1766934000, "one second before the boundary closes at the boundary");
+    ok(nextHourEpoch(1766929530) % 3600 == 0, "every boundary is a top of hour"); }
+
   // ── trip computers ───────────────────────────────────────────────────────
   { FuelTrip t;
     // An hour at 10 kn burning 40 L/h, ticked in 1 s steps.
