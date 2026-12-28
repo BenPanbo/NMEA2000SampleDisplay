@@ -106,6 +106,28 @@ static tNMEA2000_twai  g_n2k;
 volatile uint32_t g_netActivityMs = 0;
 RTC_NOINIT_ATTR char g_softResetNote[48];
 
+// ── TLS memory: PSRAM, not internal RAM ─────────────────────────────────────
+// The Arduino core builds mbedtls with CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC: every
+// byte of a TLS session comes from internal RAM. On the DIN-rail box this code
+// came from that is fine (~200 KB free). On this display the cloud probe
+// measured 53 KB free with a 45 KB largest block, and the handshake - two
+// 16 KB record buffers plus certificate parsing - failed 144 ms in, reported
+// by HTTPClient as "connection refused".
+//
+// The prebuilt library still exports the runtime allocator hook, so TLS's
+// LARGE allocations go to the 8 MB of PSRAM instead. Small ones (bignum limbs,
+// thousands of them per handshake) stay internal where they are fast; either
+// kind falls back to the other pool rather than failing.
+#include "mbedtls/platform.h"
+static void* tlsCalloc(size_t n, size_t size) {
+  const size_t bytes = n * size;
+  if (bytes >= 512)
+    return heap_caps_calloc_prefer(n, size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                               MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return heap_caps_calloc_prefer(n, size, 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT,
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
 // uiTick decodes these; loop()'s 1 Hz block feeds them to the underway
 // detector. Plain volatiles: single writer, single reader, torn floats
 // impossible on this core (32-bit aligned stores).
@@ -844,6 +866,9 @@ void setup() {
   Serial.println("NMEA 2000 display starting");
 
   g_stateLock = xSemaphoreCreateMutex();
+
+  // Before WiFi or anything else can open a TLS session - see tlsCalloc().
+  mbedtls_platform_set_calloc_free(tlsCalloc, free);
 
   unitsLoad();
   alarmsLoad();
