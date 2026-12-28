@@ -324,7 +324,7 @@ document.getElementById('st').textContent=
  +'  auto: '+r.auto.state+(r.auto.countdownS?' '+r.auto.countdownS+'s':'')+'\n'
  +'Cloud '+r.cloud.state+(r.cloud.file?' '+r.cloud.file:'')
  +(r.cloud.chunks?' '+r.cloud.chunk+'/'+r.cloud.chunks:'')
- +'  pending parts: '+r.cloud.pendingParts+'  uploaded: '+r.cloud.uploads
+ +'  waiting to upload: '+r.cloud.pendingParts+'  uploaded this boot: '+r.cloud.uploads
  +(r.cloud.err?'\nCloud error: '+r.cloud.err:'')+'\n'
  +'Card '+r.fs.usedMB+'/'+r.fs.totalMB+' MB   WiFi '+(r.net.sta?r.net.ip+' ('+r.net.rssi+' dBm)':'AP mode');
 }catch(e){}}
@@ -376,9 +376,10 @@ t.innerHTML='<tr><td>querying...</td></tr>';
 try{const q=await fetch('/api/cloud/list');const r=await q.json();
 if(!q.ok){t.innerHTML='<tr><td class=err>'+(r.error||'failed')+'</td></tr>';return;}
 const a=Array.isArray(r)?r:(r.recordings||[]);
-t.innerHTML='<tr><th>name</th><th>size</th><th>frames</th><th>note</th></tr>'+
+t.innerHTML='<tr><th>name</th><th>size</th><th>frames</th><th>uploaded</th><th>device</th><th>notes</th></tr>'+
 a.map(f=>'<tr><td>'+(f.name||f.id||'?')+'</td><td>'+(f.size?(f.size>>10)+' KB':'')+
-'</td><td>'+(f.frames||'')+'</td><td>'+(f.note||'')+'</td></tr>').join('')
+'</td><td>'+(f.frames||'')+'</td><td>'+(f.created?f.created.slice(0,16).replace('T',' '):'')+
+'</td><td>'+(f.deviceId||'')+'</td><td>'+(f.notes||'')+(f.engine?' / '+f.engine:'')+'</td></tr>').join('')
 ||'<tr><td>repository is empty</td></tr>';
 }catch(e){t.innerHTML='<tr><td class=err>query failed</td></tr>';}}
 async function probe(){const t=document.getElementById('cloudfiles');

@@ -165,8 +165,10 @@ static void recFinalize() {
     m.durationMs = durationMs;
     strlcpy(m.proto, proto, sizeof(m.proto));
     metaWrite(g_rec.name, m);
-    if (g_settings.cloudAuto && cloudConfigured()) cloudQueueUpload(g_rec.name);
+    // No RAM queue any more: with the marker cleared below, the backlog scan
+    // finds this file within seconds, and keeps finding it until it is up.
   }
+  g_recOpenName[0] = 0;
   g_storageBusy &= ~1;
   g_rec.stopping = false;
   Serial.printf("[rec] closed %s: %lu frames, %llu bytes, %lu drops\n", g_rec.name,
@@ -276,6 +278,9 @@ inline bool recStart(const char* tripPrefix = nullptr) {
     strlcpy(g_recOpenName, g_rec.name, sizeof(g_recOpenName));
   } else {
     storageNextName(g_rec.name, sizeof(g_rec.name), g_settings.recPrefix);
+    // The uploader's backlog now includes manual recordings, so the open one
+    // needs the same "hands off" marker a trip part has always had.
+    strlcpy(g_recOpenName, g_rec.name, sizeof(g_recOpenName));
   }
   g_rec.cloud = !tripPrefix && g_settings.cloudRecord && cloudConfigured();
   g_rec.chunkIdx = 0; g_rec.chunkBytes = 0;

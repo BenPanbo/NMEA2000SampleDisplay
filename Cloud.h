@@ -400,7 +400,15 @@ inline uint32_t tripOldest(bool uploaded, char* out, size_t n) {
   while (dir && (f = dir.openNextFile())) {
     String nm = f.name();
     f.close();
-    if (!isTripFile(nm.c_str()) || !isLogName(nm.c_str()) || nm == g_recOpenName) continue;
+    if (!isLogName(nm.c_str()) || nm == g_recOpenName) continue;
+    // Which files count depends on the question. Asked for UPLOADED files (to
+    // delete when the card runs low), only trips qualify - a manual recording
+    // someone made on purpose is never auto-deleted. Asked for files still to
+    // upload, trips always qualify and, with "upload when finished" on, so
+    // does everything else: on the donor box a manual recording got exactly
+    // one upload attempt from a RAM queue, so one failure or a reboot
+    // stranded it as "pending" forever. Found on this display within the hour.
+    if (!isTripFile(nm.c_str()) && (uploaded || !g_settings.cloudAuto)) continue;
     LogMeta m; metaRead(nm.c_str(), m);
     if ((m.cloudId[0] != 0) != uploaded) continue;
     count++;

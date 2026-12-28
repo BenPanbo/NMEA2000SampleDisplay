@@ -14,7 +14,7 @@
 #include "Config.h"                     // the display's board switch (N2K_BOARD_LCD7)
 
 #define FW_NAME     "NMEA2000SampleDisplay"
-#define FW_VERSION  "1.2.3"
+#define FW_VERSION  "1.2.4"
 
 // ── CAN pins: one source of truth with the display's board switch ──────────
 #ifndef N2K_TWAI_TX_PIN
