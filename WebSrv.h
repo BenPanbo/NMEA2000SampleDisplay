@@ -192,6 +192,30 @@ static void handleCloudList() {
   g_netActivityMs = millis();
 }
 
+// Diagnostics: one GET against the repository, reporting exactly what the
+// device saw - HTTP code (negative = never connected), round-trip time, and
+// the heap situation at that moment. Ported from CANLogger because "why can
+// this box not reach the server" is unanswerable from a one-line error, and
+// on THIS unit the leading suspect is internal RAM: the TLS handshake wants
+// ~45 KB in large pieces, and a display's internal heap is far busier than a
+// DIN-rail box's.
+static void handleCloudProbe() {
+  CloudReq q; q.path = "/recordings";
+  uint32_t blockBefore = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  bool ok = cloudDo(q);
+  JsonDocument d;
+  d["ok"] = ok;
+  d["code"] = q.code;
+  d["ms"] = g_cloud.lastMs;
+  d["err"] = g_cloud.err;
+  d["resp"] = q.resp.substring(0, 300);
+  d["heap"] = ESP.getFreeHeap();
+  d["blockBefore"] = blockBefore;
+  d["blockAfter"] = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  d["rssi"] = WiFi.RSSI();
+  sendJson(d);
+}
+
 // ── settings: the cloud repository ──────────────────────────────────────────
 // The token is write-only: the GET reports whether one is set, never its
 // value. A boat's web page gets read over marina WiFi by whoever is curious,
@@ -278,7 +302,7 @@ input,button{font-size:1em;padding:6px}
 <h2>Recording</h2>
 <p><button id=recbtn onclick=recToggle()>Record</button> <span id=recmsg></span></p>
 <h2>Recordings on the card</h2><table id=files></table>
-<h2>In the repository <button onclick=cloudls()>refresh</button></h2>
+<h2>In the repository <button onclick=cloudls()>refresh</button> <button onclick=probe()>test connection</button></h2>
 <table id=cloudfiles><tr><td>press refresh to query the repository</td></tr></table>
 <h2>Bus devices</h2><table id=devs></table>
 <h2>Cloud repository</h2>
@@ -357,6 +381,11 @@ a.map(f=>'<tr><td>'+(f.name||f.id||'?')+'</td><td>'+(f.size?(f.size>>10)+' KB':'
 '</td><td>'+(f.frames||'')+'</td><td>'+(f.note||'')+'</td></tr>').join('')
 ||'<tr><td>repository is empty</td></tr>';
 }catch(e){t.innerHTML='<tr><td class=err>query failed</td></tr>';}}
+async function probe(){const t=document.getElementById('cloudfiles');
+t.innerHTML='<tr><td>probing...</td></tr>';
+try{const r=await(await fetch('/api/cloud/probe')).json();
+t.innerHTML='<tr><td><pre>'+JSON.stringify(r,null,1)+'</pre></td></tr>';}
+catch(e){t.innerHTML='<tr><td class=err>probe failed</td></tr>';}}
 st();files();cfg();devs();
 setInterval(st,2000);setInterval(files,15000);setInterval(devs,15000);
 </script></body></html>)html";
@@ -374,6 +403,7 @@ inline void webBegin() {
   server.on("/api/files/delete", HTTP_POST, handleDelete);
   server.on("/api/devices", HTTP_GET, handleDevices);
   server.on("/api/cloud/list", HTTP_GET, handleCloudList);
+  server.on("/api/cloud/probe", HTTP_GET, handleCloudProbe);
   server.on("/api/settings", HTTP_GET, handleSettingsGet);
   server.on("/api/settings", HTTP_POST, handleSettingsPost);
   server.on("/api/record/start", HTTP_POST, handleRecStart);
