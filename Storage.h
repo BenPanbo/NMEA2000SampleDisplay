@@ -40,9 +40,17 @@ inline bool storageBegin() {
   return g_fsReady;
 }
 
-inline size_t fsTotal() { return g_fsReady ? SD.totalBytes() : 0; }
-inline size_t fsUsed()  { return g_fsReady ? SD.usedBytes() : 0; }
-inline size_t fsFree()  { size_t t = fsTotal(), u = fsUsed(); return t > u ? t - u : 0; }
+// 64-bit, and it matters. These returned size_t on the donor box, whose whole
+// filesystem is 9.9 MB. size_t is 32 bits on the ESP32, so pointed at an SD
+// card every figure silently wrapped at 4 GiB: the web page reported a
+// 1136 MB card (nobody makes one - the skipper caught it), and far worse, the
+// recorder's "card full" tests below ran on the wrapped numbers. It worked by
+// luck. Past the next 4 GiB boundary it would have refused to record, or
+// deleted uploaded trip parts to free space on a nearly empty card.
+inline uint64_t fsTotal() { return g_fsReady ? SD.totalBytes() : 0; }
+inline uint64_t fsUsed()  { return g_fsReady ? SD.usedBytes() : 0; }
+inline uint64_t fsFree()  { uint64_t t = fsTotal(), u = fsUsed(); return t > u ? t - u : 0; }
+static_assert(sizeof(decltype(fsFree())) == 8, "card sizes must be 64-bit - see the note above");
 
 // A name we will accept from the network: one path component, sane length,
 // one of the extensions we can read.

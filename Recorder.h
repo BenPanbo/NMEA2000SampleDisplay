@@ -99,7 +99,7 @@ inline void recPush(const CanFrame& f) {
 }
 
 // Free space for a trip by dropping uploaded parts; unuploaded ones only if allowed.
-static void tripMakeRoom(size_t need) {
+static void tripMakeRoom(uint64_t need) {
   for (int i = 0; i < 40 && fsFree() < need; i++) {
     char name[48];
     bool found = tripOldest(true, name, sizeof(name)) > 0;
@@ -331,7 +331,7 @@ inline void recTick() {
   float inst = (float)(b - g_rec.bytesAtTick);
   g_rec.bytesAtTick = b;
   g_rec.rateBps = g_rec.rateBps ? g_rec.rateBps * 0.7f + inst * 0.3f : inst;
-  size_t freeB = fsFree();
+  uint64_t freeB = fsFree();
   g_rec.remainingS = g_rec.rateBps > 1 ? (uint32_t)((freeB > REC_MIN_FREE_BYTES ? freeB - REC_MIN_FREE_BYTES : 0) / g_rec.rateBps) : 0;
   strlcpy(g_rec.proto, protoName(g_rec.n2k, g_rec.j1939, g_rec.frames, g_rec.stdFrames), sizeof(g_rec.proto));
 }

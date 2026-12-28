@@ -94,8 +94,10 @@ static void handleStatus() {
 
   JsonObject fs = d["fs"].to<JsonObject>();
   fs["ready"] = g_fsReady;
-  fs["totalMB"] = (uint32_t)(fsTotal() >> 20);
-  fs["usedMB"]  = (uint32_t)(fsUsed() >> 20);
+  { uint64_t t = fsTotal(), u = fsUsed();     // one pair of card queries, not three
+    fs["totalMB"] = (uint32_t)(t >> 20);
+    fs["usedMB"]  = (uint32_t)(u >> 20);
+    fs["freeMB"]  = (uint32_t)((t > u ? t - u : 0) >> 20); }
 
   JsonObject net = d["net"].to<JsonObject>();
   net["sta"] = WiFi.status() == WL_CONNECTED;
@@ -326,7 +328,8 @@ document.getElementById('st').textContent=
  +(r.cloud.chunks?' '+r.cloud.chunk+'/'+r.cloud.chunks:'')
  +'  waiting to upload: '+r.cloud.pendingParts+'  uploaded this boot: '+r.cloud.uploads
  +(r.cloud.err?'\nCloud error: '+r.cloud.err:'')+'\n'
- +'Card '+(r.fs.totalMB-r.fs.usedMB)+' MB free of '+r.fs.totalMB+' MB   WiFi '+(r.net.sta?r.net.ip+' ('+r.net.rssi+' dBm)':'AP mode');
+ +'Card '+(r.fs.freeMB>2048?(r.fs.freeMB/1024).toFixed(1)+' GB':r.fs.freeMB+' MB')+' free of '
+ +(r.fs.totalMB>2048?(r.fs.totalMB/1024).toFixed(1)+' GB':r.fs.totalMB+' MB')+'   WiFi '+(r.net.sta?r.net.ip+' ('+r.net.rssi+' dBm)':'AP mode');
 }catch(e){}}
 async function files(){try{const r=await(await fetch('/api/files')).json();
 const t=document.getElementById('files');
