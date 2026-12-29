@@ -197,10 +197,21 @@ inline lv_obj_t* settingsScreenCreate() {
   s_pass = lv_textarea_create(scr);
   lv_textarea_set_one_line(s_pass, true);
   lv_textarea_set_password_mode(s_pass, true);
-  lv_obj_set_width(s_pass, 470);
+  lv_obj_set_width(s_pass, 380);
   lv_obj_align(s_pass, LV_ALIGN_TOP_LEFT, 130, 120);
   lv_textarea_set_text(s_pass, g_settings.staPass);
   lv_obj_add_event_cb(s_pass, s_onPassFocus, LV_EVENT_ALL, NULL);
+
+  // A password typed blind on a touch keyboard is the likeliest thing to be
+  // wrong on this whole screen, so let it be looked at. Hidden by default.
+  lv_obj_t* show = lv_checkbox_create(scr);
+  lv_checkbox_set_text(show, "Show");
+  lv_obj_set_style_text_font(show, &lv_font_montserrat_20, 0);
+  lv_obj_align(show, LV_ALIGN_TOP_LEFT, 522, 128);
+  lv_obj_add_event_cb(show, [](lv_event_t* e) {
+    lv_obj_t* cb = (lv_obj_t*)lv_event_get_target(e);
+    lv_textarea_set_password_mode(s_pass, !lv_obj_has_state(cb, LV_STATE_CHECKED));
+  }, LV_EVENT_VALUE_CHANGED, NULL);
 
   lv_obj_t* conn = lv_btn_create(scr);
   lv_obj_set_size(conn, 120, 44);

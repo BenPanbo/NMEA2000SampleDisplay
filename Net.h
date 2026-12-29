@@ -36,6 +36,11 @@
 #include "GwSettings.h"
 #include "RtcShim.h"
 
+// Log through stdout, not Serial. Serial is UART0 only - the "UART" socket.
+// stdout also reaches the native "USB" socket, which is the one that gets
+// plugged in on the boat, and a log nobody can read diagnoses nothing.
+#define NETLOG(...) printf(__VA_ARGS__)
+
 static void netWatchStart();
 static void netWatchStop();
 static void netWatchTick();
@@ -49,13 +54,14 @@ inline bool     s_wasConnected = false;
 
 #define NET_RETRY_MIN_MS   15000UL
 #define NET_RETRY_MAX_MS  120000UL
-#define NET_JOIN_LIMIT_MS  25000UL        // a touch-screen join gives up after this
-#define NET_JOIN_RETRY_MS   7000UL
+#define NET_JOIN_LIMIT_MS  30000UL        // a touch-screen join gives up after this
+#define NET_JOIN_STALL_MS  12000UL        // an attempt silent this long is restarted
 
 // Why the last attempt ended, straight from the driver. Written on the WiFi
 // event task, read everywhere else.
 inline std::atomic<uint8_t>  g_netReason{0};
 inline std::atomic<uint32_t> g_netAuthFails{0};
+inline std::atomic<uint32_t> g_netEndMs{0};        // when the last attempt ended
 
 static bool netReasonIsAuth(uint8_t r) {
   return r == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT || r == WIFI_REASON_HANDSHAKE_TIMEOUT ||
@@ -86,8 +92,9 @@ static void netOnWifiEvent(arduino_event_t* e) {
   uint8_t r = e->event_info.wifi_sta_disconnected.reason;
   if (r == WIFI_REASON_ASSOC_LEAVE) return;          // our own disconnect - not news
   g_netReason = r;
+  g_netEndMs = millis();
   if (netReasonIsAuth(r)) g_netAuthFails++;
-  Serial.printf("[net] attempt ended: reason %u (%s)\n", (unsigned)r,
+  NETLOG("[net] attempt ended: reason %u (%s)\n", (unsigned)r,
                 WiFi.disconnectReasonName((wifi_err_reason_t)r));
 }
 
@@ -96,7 +103,7 @@ static void netStartAp() {
   WiFi.mode(g_settings.staSsid[0] ? WIFI_AP_STA : WIFI_AP);
   const char* pw = strlen(g_settings.apPass) >= 8 ? g_settings.apPass : nullptr;   // <8 chars = open AP (WPA2 minimum)
   g_apUp = WiFi.softAP(g_settings.apSsid, pw);
-  Serial.printf("[net] AP '%s' %s at %s\n", g_settings.apSsid, g_apUp ? "up" : "FAILED",
+  NETLOG("[net] AP '%s' %s at %s\n", g_settings.apSsid, g_apUp ? "up" : "FAILED",
                 WiFi.softAPIP().toString().c_str());
 }
 
@@ -107,7 +114,7 @@ static void netStartMdns() {
     MDNS.addService("canraw", "tcp", g_settings.linkPort);
     if (g_settings.nmeaPort) MDNS.addService("nmea-0183", "tcp", g_settings.nmeaPort);
     g_mdnsUp = true;
-    Serial.printf("[net] mDNS: http://%s.local/\n", g_settings.hostname);
+    NETLOG("[net] mDNS: http://%s.local/\n", g_settings.hostname);
   }
 }
 
@@ -140,7 +147,7 @@ static bool netStaStart() {
     if (!ok) delay(120);
   }
   s_staAttemptMs = millis();
-  if (!ok) Serial.println("[net] the radio would not take a connect request");
+  if (!ok) NETLOG("[net] the radio would not take a connect request\n");
   return ok;
 }
 
@@ -155,7 +162,7 @@ inline void netBegin() {
     WiFi.mode(WIFI_STA);
     netStaStart();
     s_staRetryMs = NET_RETRY_MIN_MS;
-    Serial.printf("[net] connecting to '%s'\n", g_settings.staSsid);
+    NETLOG("[net] connecting to '%s'\n", g_settings.staSsid);
   }
   if (!g_settings.staSsid[0] || g_settings.apAlways) netStartAp();
   if (g_apUp) netStartMdns();
@@ -235,16 +242,16 @@ static String netScanRun() {
 
   int n = WiFi.scanNetworks();
   if (n == WIFI_SCAN_FAILED || n == WIFI_SCAN_RUNNING) {
-    Serial.printf("[net] scan wedged (code=%d) - cycling the radio and retrying\n", n);
+    NETLOG("[net] scan wedged (code=%d) - cycling the radio and retrying\n", n);
     WiFi.scanDelete();
     netRadioCycle();
     n = WiFi.scanNetworks();
   }
   String out;
   if (n < 0) {
-    Serial.printf("[net] scan failed, code=%d\n", n);
+    NETLOG("[net] scan failed, code=%d\n", n);
   } else {
-    Serial.printf("[net] scan found %d network(s)\n", n);
+    NETLOG("[net] scan found %d network(s)\n", n);
     for (int i = 0; i < n; i++) {
       String s = WiFi.SSID(i);
       if (!s.length()) continue;
@@ -259,7 +266,7 @@ static String netScanRun() {
 
 static void netJoinFail(uint8_t reason) {
   s_joinFailReason = reason;
-  Serial.printf("[net] could not join '%s' (reason %u) - going back to '%s'\n",
+  NETLOG("[net] could not join '%s' (reason %u) - going back to '%s'\n",
                 s_joinSsid, (unsigned)reason, s_prevSsid);
   strlcpy(g_settings.staSsid, s_prevSsid, sizeof(g_settings.staSsid));
   strlcpy(g_settings.staPass, s_prevPass, sizeof(g_settings.staPass));
@@ -284,7 +291,7 @@ inline void netPoll() {
     s_joinStartMs = s_joinTryMs = now;
     s_joinTries = 1;
     g_netJoin = NJ_TRYING;
-    Serial.printf("[net] joining '%s'\n", s_joinSsid);
+    NETLOG("[net] joining '%s'\n", s_joinSsid);
     if (!netStaStart()) netJoinFail(0);
     return;
   }
@@ -296,17 +303,25 @@ inline void netPoll() {
       settingsSave();                                   // writes the pair to "net"
       s_staRetryMs = NET_RETRY_MIN_MS;
       g_netJoin = NJ_OK;
-      Serial.printf("[net] joined '%s' and saved it\n", s_joinSsid);
+      NETLOG("[net] joined '%s' and saved it\n", s_joinSsid);
     } else if (g_netAuthFails.load() - s_joinAuthBase >= 2) {
       netJoinFail(g_netReason.load());                  // twice refused on the handshake: it is the password
     } else if (now - s_joinStartMs > NET_JOIN_LIMIT_MS) {
       netJoinFail(g_netReason.load());
-    } else if (now - s_joinTryMs > NET_JOIN_RETRY_MS && !WiFi.STA.connected()) {
-      // Not even associated after 7 s: that attempt is over. (Associated and
-      // waiting on DHCP is left alone.) A crowded marina drops single tries.
-      s_joinTryMs = now;
-      s_joinTries++;
-      netStaStart();
+    } else if (!WiFi.STA.connected()) {
+      // Go again once the driver says the attempt is OVER (and a second has
+      // passed), never on a timer alone: a timer shorter than a failing
+      // handshake restarts every attempt before it can report why it failed.
+      // The 500 ms floor ignores whatever our own disconnect stirred up. An
+      // attempt that says nothing at all for 12 s is restarted regardless.
+      uint32_t endMs = g_netEndMs.load();
+      bool ended   = (int32_t)(endMs - s_joinTryMs) > 500 && now - endMs > 1000;
+      bool stalled = now - s_joinTryMs > NET_JOIN_STALL_MS;
+      if (ended || stalled) {
+        s_joinTryMs = now;
+        s_joinTries++;
+        netStaStart();
+      }
     }
     return;
   }
@@ -329,8 +344,14 @@ inline void netPoll() {
 inline int netStatusText(char* out, size_t n) {
   uint8_t j = g_netJoin.load();
   if (j == NJ_REQUESTED || j == NJ_TRYING) {
-    if (s_joinTries > 1) snprintf(out, n, "Joining %.32s ... try %u", s_joinSsid, (unsigned)s_joinTries);
-    else                 snprintf(out, n, "Joining %.32s ...", s_joinSsid);
+    if (s_joinTries > 1) {
+      // Say why the earlier tries ended while still trying - it is the one
+      // piece of evidence the person at the screen can read out.
+      uint8_t r = g_netReason.load();
+      const char* why = netReasonText(r);
+      if (why) snprintf(out, n, "Joining %.32s ... try %u (%s)", s_joinSsid, (unsigned)s_joinTries, why);
+      else     snprintf(out, n, "Joining %.32s ... try %u (error %u)", s_joinSsid, (unsigned)s_joinTries, (unsigned)r);
+    } else snprintf(out, n, "Joining %.32s ...", s_joinSsid);
     return 3;
   }
   if (WiFi.status() == WL_CONNECTED) {
@@ -358,14 +379,14 @@ inline void netTick() {
   uint32_t now = millis();
   bool connected = WiFi.status() == WL_CONNECTED;
   if (connected && !s_wasConnected) {
-    Serial.printf("[net] STA connected: %s (RSSI %d)\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    NETLOG("[net] STA connected: %s (RSSI %d)\n", WiFi.localIP().toString().c_str(), WiFi.RSSI());
     netStartMdns();
     ntpBegin();
     netWatchStart();
     s_staRetryMs = NET_RETRY_MIN_MS;
   }
   if (!connected && s_wasConnected) {
-    Serial.println("[net] STA lost");
+    NETLOG("[net] STA lost\n");
     netWatchStop();
     s_staDownMs = now;
     // Nobody reconnects for us any more, so go again at once - unless the link
@@ -379,7 +400,7 @@ inline void netTick() {
   uint8_t j = g_netJoin.load();
   bool joining = j == NJ_REQUESTED || j == NJ_TRYING;
   if (g_settings.staSsid[0] && !connected && !g_apUp && now - s_staDownMs > 20000) {
-    Serial.println("[net] STA not connected after 20 s - starting AP as well");
+    NETLOG("[net] STA not connected after 20 s - starting AP as well\n");
     netStartAp();
     netStartMdns();
   }
@@ -447,7 +468,7 @@ static void netWatchTick() {
   // silence with no traffic is already far beyond any normal gap.
   if (quiet < 20000 || idle < 20000) { s_netStage = 0; return; }
   if (s_netStage == 0) {
-    Serial.println("[net] gateway silent 20 s and no traffic - reconnecting WiFi");
+    NETLOG("[net] gateway silent 20 s and no traffic - reconnecting WiFi\n");
     g_netReconnects++;
     netWatchStop();
     netStaStart();
@@ -458,7 +479,7 @@ static void netWatchTick() {
     // rail that is the right call. This firmware is the chartplotter at the
     // helm: nothing about a dead marina hotspot justifies blanking the chart
     // underway. Tear WiFi down and let the normal retry ladder rebuild it.
-    Serial.println("[net] still dead after reconnect - cycling WiFi, NOT restarting");
+    NETLOG("[net] still dead after reconnect - cycling WiFi, NOT restarting\n");
     strlcpy(g_softResetNote, "network stack dead - wifi cycled", sizeof(g_softResetNote));
     g_netReconnects++;
     netRadioCycle();
