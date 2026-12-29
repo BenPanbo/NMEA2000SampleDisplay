@@ -239,6 +239,13 @@ The display carries the recorder/cloud/web stack from CANLogger-Playback
   and delete, manual record, reboot, and **OTA firmware upload** - export the
   `.bin` from the IDE and install it from any browser. OTA is refused while a
   recording runs.
+- **Recording stats** on the page while a recording runs: elapsed time,
+  messages, average and current message rate, size and data rate, devices
+  and message types heard, drops, and how long the card lasts at this rate.
+- **A recorder fault restarts the trip; only a person's Stop holds it off.**
+  If the card errors under way the trip resumes as a new file within seconds
+  (backing off if it keeps failing). Every recording's end and its reason is
+  shown on the page and appended to `/events.log` on the card.
 - **One CAN driver.** `CanBus.h` owns the TWAI peripheral; the NMEA2000
   library rides on it through the slimmed `N2kTwai.h` adapter, and the
   recorder taps the same frame fan-out. The old raw candump capture is gone

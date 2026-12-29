@@ -128,7 +128,16 @@
     //
     // The constraint below still holds: 800*480 / 16000 = 24, an even number.
     // If tearing persists, WIDTH * 40 is also valid (384000/32000 = 12).
+    //
+    // The two buffers the driver keeps are INTERNAL RAM: 2 x 32 KB on the 5"
+    // panel at WIDTH * 20. On the 7" the same multiple would be 2 x 41 KB,
+    // which this firmware does not have to give, so it stays at the vendor
+    // default there (1024*600/2 / 10240 = 30, a whole number as required).
+    #if ESP_PANEL_USE_1024_600_LCD
+    #define ESP_PANEL_BOARD_LCD_RGB_BOUNCE_BUF_SIZE (ESP_PANEL_BOARD_WIDTH * 10)
+    #else
     #define ESP_PANEL_BOARD_LCD_RGB_BOUNCE_BUF_SIZE (ESP_PANEL_BOARD_WIDTH * 20)
+    #endif
                                                             // Bounce buffer size in bytes. It is used to avoid screen drift
                                                             // for ESP32-S3. Typically set to `ESP_PANEL_BOARD_WIDTH * 10`
                                                             // The size should satisfy `size * N = LCD_width * LCD_height`,

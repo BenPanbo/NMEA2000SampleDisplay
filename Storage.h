@@ -52,6 +52,20 @@ inline uint64_t fsUsed()  { return g_fsReady ? SD.usedBytes() : 0; }
 inline uint64_t fsFree()  { uint64_t t = fsTotal(), u = fsUsed(); return t > u ? t - u : 0; }
 static_assert(sizeof(decltype(fsFree())) == 8, "card sizes must be 64-bit - see the note above");
 
+// Free space, or false if the card would not say. The SD library reports a
+// FAILED query as a card of zero bytes, and fsFree() above turns that into
+// "0 bytes free". Anything that ACTS on free space - stopping a recording,
+// deleting old trips to make room - must use this one, or a single hiccup on
+// the SPI bus reads as a full card.
+inline bool fsFreeKnown(uint64_t& freeB) {
+  if (!g_fsReady) return false;
+  uint64_t t = SD.totalBytes();
+  if (!t) return false;
+  uint64_t u = SD.usedBytes();
+  freeB = t > u ? t - u : 0;
+  return true;
+}
+
 // A name we will accept from the network: one path component, sane length,
 // one of the extensions we can read.
 inline bool safeName(const char* n) {
@@ -153,5 +167,5 @@ static void metaTask(void*) {
 }
 
 inline void storageStartMetaTask() {
-  xTaskCreatePinnedToCore(metaTask, "meta", 6144, nullptr, 1, nullptr, CORE_APP);
+  gwTaskPsram(metaTask, "meta", 6144, nullptr, 1, nullptr, CORE_APP);
 }

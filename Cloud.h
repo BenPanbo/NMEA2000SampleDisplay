@@ -575,7 +575,7 @@ inline void cloudBegin() {
   s_listBuf  = (uint8_t*)heap_caps_malloc(CLOUD_LIST_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (!s_chunkBuf || !s_listBuf) { Serial.println("[cloud] no PSRAM for buffers - cloud disabled"); return; }
   if (g_fsReady) { if (!SD.exists(SPOOL_DIR)) SD.mkdir(SPOOL_DIR); spoolResume(); }
-  xTaskCreatePinnedToCore(cloudTask, "cloud", 12288, nullptr, 1, nullptr, CORE_APP);
+  gwTaskPsram(cloudTask, "cloud", 12288, nullptr, 1, nullptr, CORE_APP);
 }
 
 // ── streamed replay source ──────────────────────────────────────────────────

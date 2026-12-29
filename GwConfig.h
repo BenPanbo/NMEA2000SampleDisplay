@@ -14,7 +14,7 @@
 #include "Config.h"                     // the display's board switch (N2K_BOARD_LCD7)
 
 #define FW_NAME     "NMEA2000SampleDisplay"
-#define FW_VERSION  "1.2.9"
+#define FW_VERSION  "1.3.0"
 
 // ── CAN pins: one source of truth with the display's board switch ──────────
 #ifndef N2K_TWAI_TX_PIN
@@ -52,3 +52,22 @@
 
 extern volatile uint32_t g_netActivityMs;
 extern char g_softResetNote[48];
+
+// ── worker tasks with their stacks in PSRAM ─────────────────────────────────
+// Internal RAM is what this board runs out of (about 34 KB free on a busy bus,
+// 9 KB at the low-water mark), and it is what the display's anti-tearing
+// bounce buffer has to come from. Task stacks do not need to be internal.
+//
+// THE RULE for a task created this way: it must never touch flash - no
+// Preferences/NVS (not even a read), no OTA. A flash operation switches the
+// cache off, and with it the task's own stack. SD card, sockets and TLS are
+// all fine. The recorder's writer, the uploader and the metadata scanner
+// qualify; anything that saves settings does not.
+#include "freertos/idf_additions.h"
+#include "esp_heap_caps.h"
+inline BaseType_t gwTaskPsram(TaskFunction_t fn, const char* name, uint32_t stack, void* arg,
+                              UBaseType_t prio, TaskHandle_t* handle, BaseType_t core) {
+  if (xTaskCreatePinnedToCoreWithCaps(fn, name, stack, arg, prio, handle, core,
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) return pdPASS;
+  return xTaskCreatePinnedToCore(fn, name, stack, arg, prio, handle, core);     // no PSRAM to spare: as before
+}

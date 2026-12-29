@@ -44,6 +44,15 @@ struct RecStats {
   uint32_t part = 0;
   int64_t  segStartUs = 0;
   uint32_t segEndEpoch = 0;        // wall-clock top of hour this part closes at; 0 = clock unset
+  // How the last recording ended. lastError is wiped by the next start, which
+  // is how a trip that died under way left no trace of why; this is not.
+  volatile bool userStop = false;  // Stop was pressed (as opposed to: the recorder gave up)
+  char     stopWhy[32] = "";       // reason handed to recStop()
+  char     endName[48] = "";
+  char     endWhy[48]  = "";
+  uint32_t endUptimeS  = 0;
+  uint32_t endFrames   = 0;
+  bool     endError    = false;    // it ended on a fault, not on request
 };
 inline RecStats g_rec;
 
@@ -100,7 +109,9 @@ inline void recPush(const CanFrame& f) {
 
 // Free space for a trip by dropping uploaded parts; unuploaded ones only if allowed.
 static void tripMakeRoom(uint64_t need) {
-  for (int i = 0; i < 40 && fsFree() < need; i++) {
+  for (int i = 0; i < 40; i++) {
+    uint64_t fr;
+    if (!fsFreeKnown(fr) || fr >= need) return;        // never delete on a reading the card did not give
     char name[48];
     bool found = tripOldest(true, name, sizeof(name)) > 0;
     if (!found && g_settings.autoOverwrite) found = tripOldest(false, name, sizeof(name)) > 0;
@@ -146,6 +157,22 @@ static bool tripRotate(int64_t now) {
 static void recFinalize() {
   s_recFile.flush();
   s_recFile.close();
+  // Keep how it ended, and write it down on the card: the status page only
+  // has room for the latest, and "it stopped an hour ago, why?" is the question.
+  g_rec.endError = g_rec.lastError[0] != 0;
+  strlcpy(g_rec.endName, g_rec.name, sizeof(g_rec.endName));
+  strlcpy(g_rec.endWhy, g_rec.endError ? g_rec.lastError : (g_rec.stopWhy[0] ? g_rec.stopWhy : "stopped"), sizeof(g_rec.endWhy));
+  g_rec.endUptimeS = millis() / 1000;
+  g_rec.endFrames = g_rec.frames;
+  g_rec.stopWhy[0] = 0;
+  { File ev = SD.open("/events.log", FILE_APPEND);
+    if (ev) {
+      char ts[24] = "no-clock";
+      if (timeValid()) timeStamp(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S");
+      ev.printf("%s up %lus  %s ended: %s (%lu frames, %lu dropped)\n", ts, (unsigned long)g_rec.endUptimeS,
+                g_rec.endName, g_rec.endWhy, (unsigned long)g_rec.frames, (unsigned long)g_rec.drops);
+      ev.close();
+    } }
   if (g_rec.autoTrip) {
     tripClosePart(g_rec.lastFrameUs);
     g_recOpenName[0] = 0;
@@ -177,6 +204,7 @@ static void recFinalize() {
 
 static void recWriterTask(void*) {
   int64_t lastWrite = 0, lastFlush = 0, lastFree = 0;
+  int lowReadings = 0;
   for (;;) {
     if (!g_rec.active && !g_rec.stopping) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
     int64_t now = esp_timer_get_time();
@@ -219,11 +247,20 @@ static void recWriterTask(void*) {
     if (now - lastFlush > 1000000) { s_recFile.flush(); lastFlush = now; }
     if (g_rec.active && now - lastFree > 2000000) {
       lastFree = now;
-      if (g_rec.autoTrip && fsFree() < REC_MIN_FREE_BYTES) tripMakeRoom(2 * REC_MIN_FREE_BYTES);
-      if (fsFree() < REC_MIN_FREE_BYTES) {
-        strlcpy(g_rec.lastError, "card full - recording stopped", sizeof(g_rec.lastError));
-        g_rec.active = false;
-        g_rec.stopping = true;
+      // Only on a reading the card actually gave, and only when three in a
+      // row agree. This test used to run on fsFree(), where a failed query is
+      // indistinguishable from an empty card - one bad answer and a trip
+      // under way ended as "card full" with 28 GB free.
+      uint64_t fr;
+      if (fsFreeKnown(fr)) {
+        if (g_rec.autoTrip && fr < REC_MIN_FREE_BYTES) { tripMakeRoom(2 * REC_MIN_FREE_BYTES); if (!fsFreeKnown(fr)) fr = REC_MIN_FREE_BYTES; }
+        lowReadings = fr < REC_MIN_FREE_BYTES ? lowReadings + 1 : 0;
+        if (lowReadings >= 3) {
+          lowReadings = 0;
+          strlcpy(g_rec.lastError, "card full - recording stopped", sizeof(g_rec.lastError));
+          g_rec.active = false;
+          g_rec.stopping = true;
+        }
       }
     }
     // Parts break at the top of each wall-clock hour, so every hour of a long
@@ -250,7 +287,7 @@ inline void recorderBegin() {
     Serial.println("[rec] no PSRAM for the ring buffer - recording disabled");
     return;
   }
-  xTaskCreatePinnedToCore(recWriterTask, "recWriter", 6144, nullptr, 3, nullptr, CORE_APP);
+  gwTaskPsram(recWriterTask, "recWriter", 6144, nullptr, 3, nullptr, CORE_APP);
 }
 
 // tripPrefix set = an automatic recording: always local, written in parts.
@@ -259,7 +296,8 @@ inline bool recStart(const char* tripPrefix = nullptr) {
   if (!g_fsReady)  { strlcpy(g_rec.lastError, "filesystem not mounted", sizeof(g_rec.lastError)); return false; }
   if (g_rec.active || g_rec.stopping) { strlcpy(g_rec.lastError, "already recording", sizeof(g_rec.lastError)); return false; }
   if (tripPrefix) tripMakeRoom(TRIP_SEG_BYTES + 2 * REC_MIN_FREE_BYTES);
-  if (fsFree() < 2 * REC_MIN_FREE_BYTES) { strlcpy(g_rec.lastError, "card full", sizeof(g_rec.lastError)); return false; }
+  { uint64_t fr;                    // a card that will not answer is caught by the open below, not called full
+    if (fsFreeKnown(fr) && fr < 2 * REC_MIN_FREE_BYTES) { strlcpy(g_rec.lastError, "card full", sizeof(g_rec.lastError)); return false; } }
 
   g_rec.autoTrip = tripPrefix != nullptr;
   if (tripPrefix) {
@@ -306,6 +344,8 @@ inline bool recStart(const char* tripPrefix = nullptr) {
   g_rec.rateBps = 0; g_rec.remainingS = 0;
   strlcpy(g_rec.proto, "?", sizeof(g_rec.proto));
   g_rec.lastError[0] = 0;
+  g_rec.userStop = false;
+  g_rec.stopWhy[0] = 0;
   s_recHead.store(0); s_recTail.store(0);
   g_rec.startUs = g_rec.lastFrameUs = g_rec.segStartUs = esp_timer_get_time();
   g_rec.segEndEpoch = timeValid() ? nextHourEpoch((uint32_t)time(nullptr)) : 0;
@@ -316,8 +356,9 @@ inline bool recStart(const char* tripPrefix = nullptr) {
 }
 
 // Blocks (up to 3 s) until the writer has drained and closed the file.
-inline void recStop() {
+inline void recStop(const char* why = "stopped") {
   if (!g_rec.active) return;
+  strlcpy(g_rec.stopWhy, why, sizeof(g_rec.stopWhy));
   g_rec.active = false;
   g_rec.stopping = true;
   for (int i = 0; i < 300 && g_rec.stopping; i++) vTaskDelay(pdMS_TO_TICKS(10));

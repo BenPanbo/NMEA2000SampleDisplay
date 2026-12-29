@@ -25,6 +25,7 @@
 #include <ArduinoJson.h>
 #include "GwConfig.h"
 #include "GwSettings.h"
+#include "WebPage.h"
 #include "RtcShim.h"
 #include "CanBus.h"
 #include "Storage.h"
@@ -79,9 +80,34 @@ static void handleStatus() {
   rec["drops"] = g_rec.drops;
   rec["part"] = g_rec.part;
   rec["error"] = g_rec.lastError;
+  rec["trip"] = g_rec.autoTrip;
+  if (g_rec.active) {
+    uint32_t el = (uint32_t)((esp_timer_get_time() - g_rec.startUs) / 1000000);
+    rec["elapsedS"] = el;
+    rec["avgFps"] = el ? (float)g_rec.frames / el : 0;       // over the whole recording
+    rec["fps"] = g_rec.fps;                                  // the last second
+    rec["bps"] = (uint32_t)g_rec.rateBps;                    // bytes/s to the card, smoothed
+    rec["sources"] = g_rec.srcCount;
+    rec["pgns"] = g_rec.pgnCount;
+    rec["proto"] = g_rec.proto;
+    rec["cardLastsS"] = g_rec.remainingS;
+    if (g_rec.autoTrip && g_rec.segEndEpoch && timeValid()) {
+      int32_t left = (int32_t)(g_rec.segEndEpoch - (uint32_t)time(nullptr));
+      rec["nextPartS"] = left > 0 ? left : 0;
+    }
+  }
+  if (g_rec.endName[0]) {                                    // how the previous one ended - survives the next start
+    JsonObject le = rec["lastEnd"].to<JsonObject>();
+    le["name"] = g_rec.endName;
+    le["why"] = g_rec.endWhy;
+    le["error"] = g_rec.endError;
+    le["frames"] = g_rec.endFrames;
+    le["agoS"] = millis() / 1000 - g_rec.endUptimeS;
+  }
 
   JsonObject au = d["auto"].to<JsonObject>();
   au["state"] = g_auto.state;
+  au["restarts"] = g_auto.restarts;
   au["countdownS"] = g_auto.countdownS;
 
   JsonObject cl = d["cloud"].to<JsonObject>();
@@ -263,7 +289,8 @@ static void handleRecStart() {
   else sendErr(409, g_rec.lastError);
 }
 static void handleRecStop() {
-  recStop();
+  g_rec.userStop = true;               // a person asked: the underway detector stays off until the boat stops
+  recStop("stopped from the web page");
   sendOk();
 }
 
@@ -303,111 +330,8 @@ static void handleOtaDone() {
 }
 
 // ── the page ────────────────────────────────────────────────────────────────
-// A plain interim page: live status, the file list, an OTA form. The full
-// CANLogger web app replaces this when the player comes over.
-static const char INDEX_MIN[] PROGMEM = R"html(<!DOCTYPE html>
-<html><head><meta name=viewport content="width=device-width,initial-scale=1">
-<title>N2K Display</title><style>
-body{font-family:system-ui;margin:1.2em;background:#111;color:#ddd;max-width:720px}
-h1{font-size:1.2em} h2{font-size:1em;color:#8ac;margin-top:1.4em}
-table{border-collapse:collapse;width:100%} td,th{padding:4px 8px;text-align:left;border-bottom:1px solid #333}
-a{color:#8ac} pre{white-space:pre-wrap;color:#9c9} .err{color:#e88}
-input,button{font-size:1em;padding:6px}
-</style></head><body>
-<h1>NMEA 2000 Display</h1>
-<pre id=st>loading...</pre>
-<h2>Recording</h2>
-<p><button id=recbtn onclick=recToggle()>Record</button> <span id=recmsg></span></p>
-<h2>Recordings on the card</h2><table id=files></table>
-<h2>In the repository <button onclick=cloudls()>refresh</button> <button onclick=probe()>test connection</button></h2>
-<table id=cloudfiles><tr><td>press refresh to query the repository</td></tr></table>
-<h2>Bus devices</h2><table id=devs></table>
-<h2>Cloud repository</h2>
-<form id=cfg>
-<p><label>Base URL<br><input name=cloudUrl size=42 placeholder="https://.../recordings/api"></label></p>
-<p><label>Token<br><input name=cloudToken type=password size=42 placeholder="(unchanged)"></label></p>
-<p><label>Note on uploads<br><input name=cloudNote size=30 placeholder="boat name"></label>
-<label> <input name=cloudDelete type=checkbox value=1> delete local copy after upload</label></p>
-<button>Save</button> <span id=cfgmsg></span></form>
-<h2>Firmware update</h2>
-<form id=ota><input type=file name=fw accept=".bin" required>
-<button>Install</button></form><pre id=otamsg></pre>
-<script>
-async function st(){try{const r=await(await fetch('/api/status')).json();stRec(r);
-document.getElementById('st').textContent=
- r.fw+'  up '+Math.floor(r.uptimeS/3600)+'h'+Math.floor(r.uptimeS%3600/60)+'m\n'
- +'CAN '+r.can.state+' '+r.can.rxFps+' fps, '+r.can.loadPct+'% load\n'
- +'Rec '+(r.rec.active?r.rec.name+' ('+r.rec.frames+' frames, part '+r.rec.part+')':'off')
- +'  auto: '+r.auto.state+(r.auto.countdownS?' '+r.auto.countdownS+'s':'')+'\n'
- +'Cloud '+r.cloud.state+(r.cloud.file?' '+r.cloud.file:'')
- +(r.cloud.chunks?' '+r.cloud.chunk+'/'+r.cloud.chunks:'')
- +'  waiting to upload: '+r.cloud.pendingParts+'  uploaded this boot: '+r.cloud.uploads
- +(r.cloud.err?'\nCloud error: '+r.cloud.err:'')+'\n'
- +'Card '+(r.fs.freeMB>2048?(r.fs.freeMB/1024).toFixed(1)+' GB':r.fs.freeMB+' MB')+' free of '
- +(r.fs.totalMB>2048?(r.fs.totalMB/1024).toFixed(1)+' GB':r.fs.totalMB+' MB')+'   WiFi '+(r.net.sta?r.net.ip+' ('+r.net.rssi+' dBm)':'AP mode');
-}catch(e){}}
-async function files(){try{const r=await(await fetch('/api/files')).json();
-const t=document.getElementById('files');
-t.innerHTML='<tr><th>name</th><th>size</th><th>frames</th><th>status</th><th></th></tr>'+
-r.files.map(f=>'<tr><td>'+f.name+'</td><td>'+(f.size>>10)+' KB</td><td>'+f.frames+
-'</td><td>'+(f.recording?'recording':f.cloudId?'&#10003; uploaded':'pending')+
-'</td><td><a href="/api/files/download?name='+encodeURIComponent(f.name)+'">get</a> '+
-(f.recording?'':'<a href=# onclick="del(\''+f.name+'\');return false">del</a>')+'</td></tr>').join('');
-}catch(e){}}
-async function del(n){if(!confirm('Delete '+n+'?'))return;
-await fetch('/api/files/delete?name='+encodeURIComponent(n),{method:'POST'});files();}
-document.getElementById('ota').addEventListener('submit',async ev=>{ev.preventDefault();
-const m=document.getElementById('otamsg');m.textContent='uploading...';
-const fd=new FormData(ev.target);
-try{const r=await(await fetch('/api/ota',{method:'POST',body:fd})).json();
-m.textContent=r.ok?'installed - rebooting':'failed: '+r.error;
-m.className=r.ok?'':'err';}catch(e){m.textContent='upload failed';m.className='err';}});
-async function cfg(){try{const r=await(await fetch('/api/settings')).json();
-const f=document.getElementById('cfg');
-f.cloudUrl.value=r.cloudUrl;f.cloudNote.value=r.cloudNote;
-f.cloudDelete.checked=r.cloudDelete;
-f.cloudToken.placeholder=r.tokenSet?'(set - leave empty to keep)':'(not set)';
-}catch(e){}}
-document.getElementById('cfg').addEventListener('submit',async ev=>{ev.preventDefault();
-const f=ev.target,m=document.getElementById('cfgmsg');
-const b=new URLSearchParams();
-b.set('cloudUrl',f.cloudUrl.value);b.set('cloudNote',f.cloudNote.value);
-b.set('cloudDelete',f.cloudDelete.checked?'1':'0');
-if(f.cloudToken.value)b.set('cloudToken',f.cloudToken.value);
-const r=await(await fetch('/api/settings',{method:'POST',body:b})).json();
-m.textContent=r.tokenSet?'saved':'saved (no token yet)';f.cloudToken.value='';cfg();});
-let recActive=false;
-async function recToggle(){const m=document.getElementById('recmsg');
-m.textContent=recActive?'stopping (drains the writer)...':'starting...';
-const r=await(await fetch(recActive?'/api/record/stop':'/api/record/start',{method:'POST'})).json();
-m.textContent=r.error||'';st();files();}
-function stRec(r){recActive=r.rec.active;
-document.getElementById('recbtn').textContent=recActive?'Stop recording':'Record';}
-async function devs(){try{const r=await(await fetch('/api/devices')).json();
-const t=document.getElementById('devs');
-t.innerHTML='<tr><th>SA</th><th>model</th><th>serial</th><th>sw</th><th>mfr</th></tr>'+
-r.devices.map(d=>'<tr><td>'+d.sa+'</td><td>'+(d.model||'?')+'</td><td>'+(d.serial||'')+
-'</td><td>'+(d.sw||'')+'</td><td>'+d.mfr+'</td></tr>').join('');
-}catch(e){}}
-async function cloudls(){const t=document.getElementById('cloudfiles');
-t.innerHTML='<tr><td>querying...</td></tr>';
-try{const q=await fetch('/api/cloud/list');const r=await q.json();
-if(!q.ok){t.innerHTML='<tr><td class=err>'+(r.error||'failed')+'</td></tr>';return;}
-const a=Array.isArray(r)?r:(r.recordings||[]);
-t.innerHTML='<tr><th>name</th><th>size</th><th>frames</th><th>uploaded</th><th>device</th><th>notes</th></tr>'+
-a.map(f=>'<tr><td>'+(f.name||f.id||'?')+'</td><td>'+(f.size?(f.size>>10)+' KB':'')+
-'</td><td>'+(f.frames||'')+'</td><td>'+(f.created?f.created.slice(0,16).replace('T',' '):'')+
-'</td><td>'+(f.deviceId||'')+'</td><td>'+(f.notes||'')+(f.engine?' / '+f.engine:'')+'</td></tr>').join('')
-||'<tr><td>repository is empty</td></tr>';
-}catch(e){t.innerHTML='<tr><td class=err>query failed</td></tr>';}}
-async function probe(){const t=document.getElementById('cloudfiles');
-t.innerHTML='<tr><td>probing...</td></tr>';
-try{const r=await(await fetch('/api/cloud/probe')).json();
-t.innerHTML='<tr><td><pre>'+JSON.stringify(r,null,1)+'</pre></td></tr>';}
-catch(e){t.innerHTML='<tr><td class=err>probe failed</td></tr>';}}
-st();files();cfg();devs();
-setInterval(st,2000);setInterval(files,15000);setInterval(devs,15000);
-</script></body></html>)html";
+// Lives in WebPage.h (INDEX_MIN), so the markup can be read and previewed on
+// its own.
 
 // ── wiring ──────────────────────────────────────────────────────────────────
 inline void webBegin() {

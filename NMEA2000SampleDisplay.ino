@@ -128,6 +128,13 @@ static void* tlsCalloc(size_t n, size_t size) {
                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
+// A default-constructed T in PSRAM (internal RAM if there is none to be had).
+// For big objects that live for ever; there is no matching delete.
+template <typename T> static T* psramNew() {
+  void* m = heap_caps_malloc(sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return m ? new (m) T() : new T();
+}
+
 // uiTick decodes these; loop()'s 1 Hz block feeds them to the underway
 // detector. Plain volatiles: single writer, single reader, torn floats
 // impossible on this core (32-bit aligned stores).
@@ -485,8 +492,12 @@ static void alarmBannerUpdate(uint32_t now) {
 
 // ── the UI tick ─────────────────────────────────────────────────────────────
 static void uiTick(lv_timer_t*) {
-  static N2kState s;
-  static AisTable ais;
+  // The tick's working copies of the bus state: 7 KB that has no need to be
+  // internal RAM. Function statics, so they are made on the first tick - by
+  // which time PSRAM has joined the heap, which it has not when globals are
+  // constructed.
+  static N2kState& s   = *psramNew<N2kState>();
+  static AisTable& ais = *psramNew<AisTable>();
   uint32_t now = millis();
 
   snapshot(s, ais);
@@ -640,12 +651,13 @@ static void setupDisplay() {
 #if LVGL_PORT_AVOID_TEARING_MODE
   auto lcd = board->getLCD();
   lcd->configFrameBufferNumber(LVGL_PORT_DISP_BUFFER_NUM);
-#if ESP_PANEL_DRIVERS_BUS_ENABLE_RGB && CONFIG_IDF_TARGET_ESP32S3
-  auto lcd_bus = lcd->getBus();
-  if (lcd_bus->getBasicAttributes().type == ESP_PANEL_BUS_TYPE_RGB) {
-    static_cast<BusRGB*>(lcd_bus)->configRGB_BounceBufferSize(lcd->getFrameWidth() * 10);
-  }
-#endif
+  // No bounce-buffer call here, on purpose. The vendor example sets it to
+  // "width * 10" at this point, and this sketch did too - which overrode
+  // esp_panel_board_custom_conf.h and quietly undid the doubling that file
+  // describes: the panel has been on the small buffer all along. The board
+  // config is now the one place the size is set. It is internal RAM, twice
+  // over (the driver keeps two), which is why the worker-task stacks moved to
+  // PSRAM in the same change - there was not 32 KB to spare before.
 #endif
 
   assert(board->begin());
@@ -1040,8 +1052,8 @@ void loop() {
   // same core as the LVGL task at priority 2, so a slow SD write gets preempted
   // by rendering rather than blocking it. loggerWriteRow() rate-limits itself.
   if (g_dataLogOn) {
-    static N2kState ls;
-    static AisTable lais;
+    static N2kState& ls   = *psramNew<N2kState>();
+    static AisTable& lais = *psramNew<AisTable>();
     snapshot(ls, lais);
     loggerWriteRow(ls, millis());
   }

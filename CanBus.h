@@ -62,6 +62,36 @@ inline uint32_t canFrameBits(const CanFrame& f) {
   return ((f.ext ? 67 : 47) + 8 * f.dlc) * 11 / 10;
 }
 
+// An interrupt belongs to the core that installed its driver. The display's
+// RGB panel is driven from an interrupt on core 1 that has about half a
+// millisecond to refill a buffer, or the picture tears; this driver's
+// interrupt is not in IRAM and fires once per frame on the bus (hundreds a
+// second on a real boat). Installed from setup() it landed on core 1 beside
+// the panel's. It goes on CORE_RT, where the rx task already lives, whichever
+// task asks.
+struct CanInstallJob {
+  const twai_general_config_t* g; const twai_timing_config_t* t; const twai_filter_config_t* f;
+  esp_err_t result; SemaphoreHandle_t done;
+};
+static void canInstallTask(void* p) {
+  CanInstallJob* j = (CanInstallJob*)p;
+  j->result = twai_driver_install(j->g, j->t, j->f);
+  xSemaphoreGive(j->done);
+  vTaskDelete(nullptr);
+}
+static esp_err_t canInstallOnRtCore(const twai_general_config_t* g, const twai_timing_config_t* t, const twai_filter_config_t* f) {
+  if (xPortGetCoreID() == CORE_RT) return twai_driver_install(g, t, f);
+  CanInstallJob j = { g, t, f, ESP_FAIL, xSemaphoreCreateBinary() };
+  if (!j.done) return twai_driver_install(g, t, f);
+  if (xTaskCreatePinnedToCore(canInstallTask, "canInst", 4096, &j, 10, nullptr, CORE_RT) != pdPASS) {
+    vSemaphoreDelete(j.done);
+    return twai_driver_install(g, t, f);
+  }
+  xSemaphoreTake(j.done, portMAX_DELAY);       // j lives on this stack: wait for it, however long
+  vSemaphoreDelete(j.done);
+  return j.result;
+}
+
 static bool canInstall(uint32_t kbps, uint8_t mode) {
   // NO_ACK: the controller treats a transmission as successful without an
   // acknowledgement. Other nodes still receive the frames normally. This is
@@ -80,7 +110,7 @@ static bool canInstall(uint32_t kbps, uint8_t mode) {
     default:   kbps = 250; t = TWAI_TIMING_CONFIG_250KBITS(); break;
   }
   twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-  esp_err_t e = twai_driver_install(&g, &t, &f);
+  esp_err_t e = canInstallOnRtCore(&g, &t, &f);
   if (e != ESP_OK) {
     snprintf(g_can.lastError, sizeof(g_can.lastError), "install: %s", esp_err_to_name(e));
     return false;

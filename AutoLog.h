@@ -15,6 +15,13 @@
  *
  * Pressing Stop on a trip holds automatic recording off until the boat has
  * stopped, so it does not restart under your finger.
+ *
+ * A trip that ends because the RECORDER gave up (a write error, a card that
+ * stopped answering) is a different thing and is not held: it starts again
+ * as a new trip within seconds, backing off if it keeps failing. The two
+ * cases used to share one rule, so a single card hiccup under way ended
+ * recording for the rest of the passage - found on the first trip out, when
+ * a recording stopped at 4 knots with both engines turning.
  * ============================================================================ */
 #pragma once
 #include "GwConfig.h"
@@ -27,6 +34,10 @@ struct AutoState {
   bool     mine = false;         // the recording now running was started here
   bool     held = false;
   uint32_t underMs = 0, stillMs = 0;
+  uint32_t mineMs = 0;           // how long the recording we started has run
+  uint32_t waitMs = 0;           // pause before trying again after a failure
+  uint8_t  fails = 0;            // consecutive failures, for the back-off
+  uint32_t restarts = 0;         // trips restarted after the recorder gave up
 };
 inline AutoState g_auto;
 
@@ -45,19 +56,31 @@ inline void autoTick(float sogMs, bool engineOn) {
   a.stillMs = still ? a.stillMs + 1000 : 0;
   a.countdownS = 0;
 
-  // Our recording ended without us ending it: Stop button, reboot, full card.
-  if (a.mine && !g_rec.active) { a.mine = false; a.held = true; a.stillMs = 0; }
+  // Our recording ended without us ending it.
+  if (a.mine && !g_rec.active) {
+    a.mine = false;
+    if (g_rec.userStop) { a.held = true; a.stillMs = 0; }      // Stop was pressed: off until the boat has stopped
+    else {                                                     // the recorder gave up: go again, soon
+      if (a.mineMs >= 300000UL) a.fails = 0;                   // it had been running fine for a while
+      if (a.fails < 8) a.fails++;
+      a.waitMs = 5000UL << (a.fails - 1);                      // 5 s, 10 s, ... capped below
+      if (a.waitMs > 300000UL) a.waitMs = 300000UL;
+      a.restarts++;
+    }
+  }
 
   if (!g_settings.autoRec) {
-    if (a.mine) { a.mine = false; recStop(); }
+    if (a.mine) { a.mine = false; recStop("automatic recording switched off"); }
     a.held = false;
     a.state = "off";
     return;
   }
   if (a.mine) {
+    a.mineMs += 1000;
+    if (a.mineMs >= 300000UL) a.fails = 0;
     a.state = still ? "stopping" : "recording";
     if (still) {
-      if (a.stillMs >= stopMs) { a.mine = false; recStop(); a.state = "waiting"; }
+      if (a.stillMs >= stopMs) { a.mine = false; a.fails = 0; recStop("boat stopped"); a.state = "waiting"; }
       else a.countdownS = (stopMs - a.stillMs) / 1000;
     }
     return;
@@ -72,12 +95,23 @@ inline void autoTick(float sogMs, bool engineOn) {
     a.state = "blocked";
     return;
   }
-  if (!under) { a.state = "waiting"; return; }
-  if (a.underMs < g_settings.autoStartS * 1000UL) {
+  if (!under) { a.state = "waiting"; a.waitMs = 0; return; }
+  if (a.waitMs) {                                    // after a failure: a short pause, not the full start delay
+    a.state = "retrying";
+    a.countdownS = (a.waitMs + 999) / 1000;
+    a.waitMs = a.waitMs > 1000 ? a.waitMs - 1000 : 0;
+    return;
+  }
+  if (a.underMs < g_settings.autoStartS * 1000UL && !a.fails) {
     a.state = "starting";
     a.countdownS = (g_settings.autoStartS * 1000UL - a.underMs) / 1000;
     return;
   }
-  if (recStart(TRIP_PREFIX)) { a.mine = true; a.stillMs = 0; a.state = "recording"; }
-  else a.state = "blocked";
+  if (recStart(TRIP_PREFIX)) { a.mine = true; a.mineMs = 0; a.stillMs = 0; a.state = "recording"; }
+  else {                                             // could not even open a file: back off, do not hammer the card
+    if (a.fails < 8) a.fails++;
+    a.waitMs = 5000UL << (a.fails - 1);
+    if (a.waitMs > 300000UL) a.waitMs = 300000UL;
+    a.state = "blocked";
+  }
 }
