@@ -72,6 +72,7 @@
 #include "Net.h"
 #include "AutoLog.h"
 #include "WebSrv.h"
+#include "RecStrip.h"
 #include "NamesScreen.h"
 #include "NavTab.h"
 #include "RtcClock.h"
@@ -127,6 +128,10 @@ static void* tlsCalloc(size_t n, size_t size) {
   return heap_caps_calloc_prefer(n, size, 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT,
                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
+
+// GET /api/screenshot: 1 = asked for, 2 = taken, 3 = could not. Written by the
+// web handler (loop task) and by uiTick (LVGL task), one transition each.
+static volatile uint8_t g_ssWebReq = 0;
 
 // uiTick decodes these; loop()'s 1 Hz block feeds them to the underway
 // detector. Plain volatiles: single writer, single reader, torn floats
@@ -600,6 +605,11 @@ static void uiTick(lv_timer_t*) {
   // for a diagnostic capture, which is why the status line turns red while it
   // runs so it is hard to leave on by accident.
   videoRecordTick(now);
+  recStripUpdate();
+
+  // A screenshot asked for over the network (GET /api/screenshot). It has to
+  // be taken here: LVGL's buffers belong to this thread.
+  if (g_ssWebReq == 1) g_ssWebReq = screenshotTake() ? 2 : 3;
 
   // ── status footer, only while the Menu is actually on screen ─────────────
   // Skipping it when hidden is not just a micro-optimisation: with
@@ -663,8 +673,9 @@ static void buildUi() {
   lv_obj_clear_flag(g_mainScr, LV_OBJ_FLAG_SCROLLABLE);
 
   g_tabview = lv_tabview_create(g_mainScr, LV_DIR_TOP, HDR_TAB_H);
-  lv_obj_set_size(g_tabview, hdrW(), hdrH());
+  lv_obj_set_size(g_tabview, hdrW(), hdrH() - HDR_FOOT_H);     // the recording strip has the bottom 28 px
   lv_obj_set_style_pad_all(lv_tabview_get_content(g_tabview), 0, 0);
+  recStripCreate(g_mainScr);
 
   // Shrink the tab-button row so the status strip and Menu button have a home
   // on the right. Without this the button matrix spans the full width and the
@@ -864,6 +875,86 @@ static void buildOverlays() {
     lv_obj_t* l = lv_label_create(b); lv_label_set_text(l, "Close"); lv_obj_center(l); }
 }
 
+// ── the microSD card, and everything that waits for it ──────────────────────
+// Returns true once the card is mounted and the recorder, uploader, metadata
+// scanner and chart have been started on it. Safe to call again until then;
+// loop() does, because one attempt at boot is not enough on a boat:
+//
+//   The card is not power-cycled by a restart. If the restart catches it in
+//   the middle of a read (an upload was running when new firmware was
+//   installed) it is still clocking that data out when the next boot says
+//   hello, and the mount fails. The display then ran a whole passage with
+//   "No card" - no recording, no chart cache - until someone restarted it.
+//
+// So each attempt first deselects the card and clocks it idle, a failed
+// attempt is fully torn down before the next, and loop() keeps trying.
+static bool cardBringUp() {
+  auto* exp = g_board->getIO_Expander()->getBase();
+  bool up = false;
+  for (int attempt = 0; attempt < 3 && !up; attempt++) {
+    exp->digitalWrite(SD_CS_EXIO, HIGH);        // deselected, and 160 clocks to let it finish whatever it was doing
+    SPI.begin(SD_PIN_SCK, SD_PIN_MISO, SD_PIN_MOSI, SD_DUMMY_CS);
+    SPI.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
+    for (int i = 0; i < 20; i++) SPI.transfer(0xFF);
+    SPI.endTransaction();
+    exp->digitalWrite(SD_CS_EXIO, LOW);         // EXIO4 low = card selected
+    delay(20);
+    up = loggerBegin();
+    if (!up) { SD.end(); delay(250); }
+  }
+  if (!up) return false;
+  {
+    {
+      // The old raw candump capture is gone: the recorder writes .CAN files
+      // (YDVR format, replayable, uploadable), which is that log, done better.
+      // The decoded CSV log stays - different question, different file.
+      chartAutoLoad(NAN, NAN);                  // no fix yet: load whatever is there
+      lvgl_port_lock(-1);                       // this can run long after boot now
+      if (ch_status) lv_label_set_text(ch_status, g_chartStatus);
+      lvgl_port_unlock();
+
+      storageBegin();                 // /rec and /meta on the card
+      recorderBegin();                // PSRAM ring + writer task
+      cloudBegin();                   // uploads closed trip parts as they appear
+      storageStartMetaTask();
+
+      // Restore the saved base mode now that the card is up - a raster mode
+      // needs the tile cache, and asking for it before the card mounts would
+      // fall back to vector every boot. Falls back anyway if the tiles are not
+      // there, rather than showing a mode the card cannot honour.
+      { const ChartMode want = chartModeLoad();
+        if (want != CH_MODE_VECTOR) {
+          rasterScanLevels();
+          if (!rasterInit()) {
+            Serial.println("[raster] saved mode unavailable - using the vector chart");
+          } else {
+            lvgl_port_lock(-1);
+            g_baseMode = want;
+            if (ch_baseLbl) lv_label_set_text(ch_baseLbl, ch_modeName(g_baseMode));
+            ch_setRange(g_rangeNm);
+            ch_invalidate();
+            lvgl_port_unlock();
+          }
+        } }
+    }
+  }
+  return true;
+}
+
+static bool g_cardUp = false;
+
+static void handleScreenshot() {
+  if (!g_sdReady) { server.send(503, "text/plain", "no card"); return; }
+  g_ssWebReq = 1;
+  for (int i = 0; i < 400 && g_ssWebReq == 1; i++) delay(20);      // up to 8 s; the capture itself is about 1 s
+  if (g_ssWebReq != 2) { g_ssWebReq = 0; server.send(500, "text/plain", "capture failed"); return; }
+  g_ssWebReq = 0;
+  File f = SD.open(g_ssLast, FILE_READ);
+  if (!f) { server.send(500, "text/plain", "capture not found"); return; }
+  server.streamFile(f, "image/bmp");
+  f.close();
+}
+
 // ============================================================================
 void setup() {
   Serial.begin(115200);
@@ -988,40 +1079,13 @@ void setup() {
 
   webBegin();                        // status, recordings, OTA - needs no card
 
-  // microSD last: non-fatal, and a bad card must not stall boot.
-  { auto* exp = g_board->getIO_Expander()->getBase();
-    exp->digitalWrite(SD_CS_EXIO, LOW);         // EXIO4 low = card selected
-    if (loggerBegin()) {
-      // The old raw candump capture is gone: the recorder writes .CAN files
-      // (YDVR format, replayable, uploadable), which is that log, done better.
-      // The decoded CSV log stays - different question, different file.
-      chartAutoLoad(NAN, NAN);                  // no fix yet: load whatever is there
-      if (ch_status) lv_label_set_text(ch_status, g_chartStatus);
+  // microSD last: non-fatal, and a bad card must not stall boot. If it does
+  // not mount now, loop() keeps trying.
+  g_cardUp = cardBringUp();
 
-      storageBegin();                 // /rec and /meta on the card
-      recorderBegin();                // PSRAM ring + writer task
-      cloudBegin();                   // uploads closed trip parts as they appear
-      storageStartMetaTask();
-
-      // Restore the saved base mode now that the card is up - a raster mode
-      // needs the tile cache, and asking for it before the card mounts would
-      // fall back to vector every boot. Falls back anyway if the tiles are not
-      // there, rather than showing a mode the card cannot honour.
-      { const ChartMode want = chartModeLoad();
-        if (want != CH_MODE_VECTOR) {
-          rasterScanLevels();
-          if (!rasterInit()) {
-            Serial.println("[raster] saved mode unavailable - using the vector chart");
-          } else {
-            lvgl_port_lock(-1);
-            g_baseMode = want;
-            if (ch_baseLbl) lv_label_set_text(ch_baseLbl, ch_modeName(g_baseMode));
-            ch_setRange(g_rangeNm);
-            ch_invalidate();
-            lvgl_port_unlock();
-          }
-        } }
-    } }
+  // The display's own screen over the network, for checking a layout without
+  // standing at the helm: takes a screenshot to the card and sends it.
+  server.on("/api/screenshot", HTTP_GET, handleScreenshot);
 }
 
 void loop() {
@@ -1029,6 +1093,17 @@ void loop() {
 
   webHandle();                         // HTTP + pending reboot
   netPoll();                           // joins and scans asked for by the touch screen
+
+  // No card yet: keep trying (see cardBringUp). Every 20 s at first, then
+  // once a minute - a slot with no card in it should not cost much.
+  if (!g_cardUp) {
+    static uint32_t lastTry = 0, tries = 0;
+    if (millis() - lastTry > (tries < 6 ? 20000UL : 60000UL)) {
+      lastTry = millis(); tries++;
+      g_cardUp = cardBringUp();
+      if (g_cardUp) Serial.printf("[card] mounted on retry %lu\n", (unsigned long)tries);
+    }
+  }
 
   // 1 Hz gateway housekeeping: CAN stats windows, recorder rates, network
   // state machine. The underway detector ticks from uiTick, where the decoded

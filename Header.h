@@ -43,8 +43,12 @@ inline lv_obj_t* g_tabview = nullptr;
 inline int hdrW() { return lv_disp_get_hor_res(NULL); }
 inline int hdrH() { return lv_disp_get_ver_res(NULL); }
 
-// The usable content area inside a tab page, after the tab bar and padding.
-inline int hdrContentH() { return hdrH() - HDR_TAB_H - 8; }
+// The recording strip along the bottom of the main screen (RecStrip.h).
+static const int HDR_FOOT_H  = 28;
+
+// The usable content area inside a tab page, after the tab bar, the padding
+// and the recording strip. Every tab sizes itself from this.
+inline int hdrContentH() { return hdrH() - HDR_TAB_H - 8 - HDR_FOOT_H; }
 
 // ── the shared value card ───────────────────────────────────────────────────
 // Every tab is mostly a grid of these: small grey caption, big number, small
