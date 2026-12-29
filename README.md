@@ -252,6 +252,15 @@ Unlike the DIN-rail box, this unit **never restarts itself over a dead
 network** - the watchdog cycles WiFi and gives up, because it is also the
 chartplotter.
 
+**One owner for the radio.** `Net.h` is the only code that calls the WiFi
+driver, always from `loop()`. The Settings screen leaves a request (scan,
+join) and shows the answer, including *why* a join failed; credentials are
+saved only after they have worked. Auto-reconnect is off on purpose: with it
+on, a unit carried out of range of its saved network sits in "connecting" for
+ever, the driver then refuses any new configuration (`sta is connecting,
+cannot set config`), and the radio never stops scanning. Retries back off
+from 15 s to 2 min instead, so under way the radio is almost always idle.
+
 ## Alarms
 
 Depth (shallow/deep), anchor drag, engine overheat, low oil pressure, low

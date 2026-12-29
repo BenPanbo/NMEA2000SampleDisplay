@@ -2,10 +2,9 @@
  * Settings.h  -  LVGL v8 settings screen: WiFi and display units
  *
  * WiFi: SSID dropdown (Scan to refresh), password field with an on-screen
- * keyboard, Connect button, live status line. Credentials persist in NVS via
- * configSave(). WiFi's only job on this device is NTP -> RTC, so the clock in
- * the status strip and any timestamped logging stay honest; nothing on the
- * boat side needs a network.
+ * keyboard, Connect button, live status line that says WHY a join failed.
+ * The screen never touches the radio: it leaves requests with Net.h, which
+ * saves the credentials once - and only once - they have actually worked.
  *
  * Units: one dropdown per quantity, editing the .ino's UnitPrefs in place.
  *
@@ -20,6 +19,7 @@
 #include <lvgl.h>
 #include <WiFi.h>
 #include "Config.h"
+#include "Net.h"
 #include "Units.h"
 
 inline void (*settingsOnBack)() = nullptr;   // set by main to leave Settings
@@ -31,47 +31,63 @@ inline lv_obj_t* s_stat  = nullptr;   // status label
 
 inline void s_onBack(lv_event_t*) { if (settingsOnBack) settingsOnBack(); }
 
+// Everything WiFi goes through Net.h, which does the work on the loop() task.
+// This screen only asks (netJoinRequest / netScanRequest) and shows the answer,
+// so no touch here ever waits on the radio. s_wifiPoll() below picks up scan
+// results and status changes twice a second while the screen is showing.
+inline lv_obj_t* s_scr = nullptr;
+inline bool      s_haveScan = false;          // the dropdown holds real network names
+inline uint32_t  s_scanGenSeen = 0;
+
 inline void s_refreshStatus() {
   if (!s_stat) return;
-  if (WiFi.status() == WL_CONNECTED)
-    lv_label_set_text_fmt(s_stat, "Connected: %s   IP %s   %d dBm",
-                          WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), (int)WiFi.RSSI());
-  else
-    lv_label_set_text(s_stat, "Not connected");
-  lv_obj_set_style_text_color(s_stat,
-    lv_palette_main(WiFi.status() == WL_CONNECTED ? LV_PALETTE_GREEN : LV_PALETTE_GREY), 0);
+  static char last[96] = "";
+  static int  lastTone = -1;
+  char buf[96];
+  int tone = netStatusText(buf, sizeof(buf));
+  if (tone == lastTone && !strcmp(buf, last)) return;     // full-refresh panel: do not redraw for nothing
+  strlcpy(last, buf, sizeof(last)); lastTone = tone;
+  lv_label_set_text(s_stat, buf);
+  lv_obj_set_style_text_color(s_stat, lv_palette_main(
+    tone == 1 ? LV_PALETTE_GREEN : tone == 2 ? LV_PALETTE_RED : tone == 3 ? LV_PALETTE_AMBER : LV_PALETTE_GREY), 0);
 }
 
 inline void s_populateScan() {
-  String list = wifiScanList();
-  lv_dropdown_set_options(s_ssid, list.length() ? list.c_str() : "(no networks)");
+  String list = netScanList();
+  s_haveScan = list.length() > 0;
+  lv_dropdown_set_options(s_ssid, s_haveScan ? list.c_str() : "(no networks found - Scan again)");
   // preselect the saved SSID if present in the list
-  if (cfg.wifiSsid.length()) {
-    String opts = list; int idx = 0, line = 0;
-    while (idx < (int)opts.length()) {
-      int nl = opts.indexOf('\n', idx); if (nl < 0) nl = opts.length();
-      if (opts.substring(idx, nl) == cfg.wifiSsid) { lv_dropdown_set_selected(s_ssid, line); break; }
+  if (g_settings.staSsid[0]) {
+    int idx = 0, line = 0;
+    while (idx < (int)list.length()) {
+      int nl = list.indexOf('\n', idx); if (nl < 0) nl = list.length();
+      if (list.substring(idx, nl) == g_settings.staSsid) { lv_dropdown_set_selected(s_ssid, line); break; }
       idx = nl + 1; line++;
     }
   }
 }
 
-inline void s_onScan(lv_event_t*)   { s_populateScan(); }
-
-// The gateway (Net.h) keeps its own copy of the credentials and reconnects on
-// its own schedule; without this hook a touch-screen change would be fought
-// by netTick retrying the OLD network every 30 seconds.
-inline void (*settingsOnWifiChanged)(const char* ssid, const char* pass) = nullptr;
+inline void s_onScan(lv_event_t*) {
+  s_haveScan = false;
+  lv_dropdown_set_options(s_ssid, "Scanning ...");
+  netScanRequest();
+}
 
 inline void s_onConnect(lv_event_t*) {
-  char ssid[64]; lv_dropdown_get_selected_str(s_ssid, ssid, sizeof(ssid));
-  const char* pass = lv_textarea_get_text(s_pass);
-  lv_label_set_text(s_stat, "Connecting...");
-  bool ok = wifiApply(String(ssid), String(pass));
-  if (ok) {
-    cfg.wifiSsid = ssid; cfg.wifiPass = pass; configSave();
-    if (settingsOnWifiChanged) settingsOnWifiChanged(ssid, pass);
+  if (!s_haveScan) {                      // the dropdown still holds a placeholder, not a network
+    lv_dropdown_set_options(s_ssid, "Scanning ...");
+    netScanRequest();
+    return;
   }
+  char ssid[64]; lv_dropdown_get_selected_str(s_ssid, ssid, sizeof(ssid));
+  netJoinRequest(ssid, lv_textarea_get_text(s_pass));
+  s_refreshStatus();
+}
+
+inline void s_wifiPoll(lv_timer_t*) {
+  if (lv_scr_act() != s_scr) return;
+  uint32_t gen = g_netScanGen.load();
+  if (gen != s_scanGenSeen) { s_scanGenSeen = gen; s_populateScan(); }
   s_refreshStatus();
 }
 
@@ -183,7 +199,7 @@ inline lv_obj_t* settingsScreenCreate() {
   lv_textarea_set_password_mode(s_pass, true);
   lv_obj_set_width(s_pass, 470);
   lv_obj_align(s_pass, LV_ALIGN_TOP_LEFT, 130, 120);
-  lv_textarea_set_text(s_pass, cfg.wifiPass.c_str());
+  lv_textarea_set_text(s_pass, g_settings.staPass);
   lv_obj_add_event_cb(s_pass, s_onPassFocus, LV_EVENT_ALL, NULL);
 
   lv_obj_t* conn = lv_btn_create(scr);
@@ -196,7 +212,10 @@ inline lv_obj_t* settingsScreenCreate() {
   s_stat = lv_label_create(scr);
   lv_obj_set_style_text_font(s_stat, &lv_font_montserrat_20, 0);
   lv_obj_align(s_stat, LV_ALIGN_TOP_LEFT, 14, 184);
+  lv_obj_set_width(s_stat, 772);
   s_refreshStatus();
+  s_scr = scr;
+  lv_timer_create(s_wifiPoll, 500, NULL);
 
   // ── units ────────────────────────────────────────────────────────────────
   // One dropdown per QUANTITY rather than a single metric/imperial switch,

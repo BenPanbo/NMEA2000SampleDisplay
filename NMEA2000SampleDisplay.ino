@@ -875,9 +875,6 @@ void setup() {
   dayLoad();
   tankTripLoad();
   devNamesLoad();
-  configLoad();                      // the touch Settings screen's copy of the WiFi
-                                     // creds - the gateway reads "net" itself, but
-                                     // without this the screen LOOKS unconfigured
   settingsLoad();                    // gateway settings; WiFi creds shared with "net"
   netBegin();                        // STA with AP fallback + mDNS; NTP on connect
 
@@ -919,13 +916,6 @@ void setup() {
   tb_units   = &g_units;
   g_trackScr = trackBrowserCreate();
   namesOnChanged = []() { devNamesSave(); };
-  // Touch-screen WiFi change: keep the gateway's copy current so netTick does
-  // not keep retrying the old network. wifiApply() already connected, so no
-  // netApply() here - just stop the two copies disagreeing.
-  settingsOnWifiChanged = [](const char* ssid, const char* pass) {
-    strlcpy(g_settings.staSsid, ssid, sizeof(g_settings.staSsid));
-    strlcpy(g_settings.staPass, pass, sizeof(g_settings.staPass));
-  };
   effOnTankReset = []() {
     time_t tt = time(nullptr);
     fuelTripReset(g_effTank, tt > 1600000000 ? (uint32_t)tt : 0);
@@ -1033,6 +1023,7 @@ void loop() {
   static uint32_t t = 0, r = 0, g = 0;
 
   webHandle();                         // HTTP + pending reboot
+  netPoll();                           // joins and scans asked for by the touch screen
 
   // 1 Hz gateway housekeeping: CAN stats windows, recorder rates, network
   // state machine. The underway detector ticks from uiTick, where the decoded
