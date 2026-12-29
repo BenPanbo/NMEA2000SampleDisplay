@@ -1,0 +1,17 @@
+# NMEA2000SampleDisplay partition table - 16 MB flash, two 3 MB app slots.
+#
+# This file being in the sketch folder is what makes the Arduino build use it,
+# whatever Tools > Partition Scheme says. It is here because the menu is easy
+# to lose: one USB upload with "Huge APP (3MB No OTA)" selected rewrote the
+# table with a single app slot, and the installed unit could no longer take
+# firmware over WiFi ("Partition Could Not be Found").
+#
+# Identical to the core's app3M_fat9M_16MB.csv. nvs keeps its offset and size,
+# so settings survive a reflash either way.
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x5000,
+otadata,  data, ota,     0xe000,  0x2000,
+app0,     app,  ota_0,   0x10000, 0x300000,
+app1,     app,  ota_1,   0x310000,0x300000,
+ffat,     data, fat,     0x610000,0x9E0000,
+coredump, data, coredump,0xFF0000,0x10000,

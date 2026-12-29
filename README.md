@@ -380,7 +380,11 @@ PSRAM setting is not optional):
 - Board: *ESP32S3 Dev Module*
 - **PSRAM: OPI PSRAM** — leaving this Disabled gives `no mem for frame buffer`
   and a boot loop in `setupDisplay()`
-- Flash Size: *16MB (128Mb)*, any 16 MB partition scheme
+- Flash Size: *16MB (128Mb)*. The partition table comes from `partitions.csv`
+  in the sketch folder (two 3 MB app slots), which the build uses whatever
+  *Tools > Partition Scheme* says. Pick *16M Flash (3MB APP/9.9MB FATFS)*
+  there anyway so the IDE's size limit matches. Without two slots there is no
+  update over WiFi - and a partition table can only be changed over USB.
 - USB CDC On Boot: *Enabled*
 
 Libraries: `NMEA2000` (4.24.1 tested), `ESP32_Display_Panel`, `ESP32_IO_Expander`,

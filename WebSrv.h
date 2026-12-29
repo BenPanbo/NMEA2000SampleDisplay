@@ -21,6 +21,7 @@
 #pragma once
 #include <WebServer.h>
 #include <Update.h>
+#include "esp_ota_ops.h"
 #include <ArduinoJson.h>
 #include "GwConfig.h"
 #include "GwSettings.h"
@@ -60,6 +61,7 @@ static void sendErr(int code, const char* msg) { JsonDocument d; d["error"] = ms
 static void handleStatus() {
   JsonDocument d;
   d["fw"] = FW_NAME " " FW_VERSION;
+  d["ota"] = esp_ota_get_next_update_partition(NULL) != NULL;   // false = flashed with a no-OTA partition table
   d["uptimeS"] = millis() / 1000;
 
   JsonObject can = d["can"].to<JsonObject>();
@@ -272,7 +274,12 @@ static void handleOtaData() {
   if (up.status == UPLOAD_FILE_START) {
     s_otaOk = false; s_otaErr = "";
     if (g_rec.active) { s_otaErr = "stop recording first"; return; }
-    if (!Update.begin(UPDATE_SIZE_UNKNOWN)) s_otaErr = Update.errorString();
+    // No second app slot means the unit was flashed over USB with a no-OTA
+    // partition scheme. Say so, and what to do - "Partition Could Not be
+    // Found" sent nobody anywhere.
+    if (!esp_ota_get_next_update_partition(NULL))
+      s_otaErr = "this unit has no second firmware slot - upload once over USB (the sketch's partitions.csv restores it), then updates over WiFi work again";
+    else if (!Update.begin(UPDATE_SIZE_UNKNOWN)) s_otaErr = Update.errorString();
     else Serial.printf("[ota] start: %s\n", up.filename.c_str());
   } else if (up.status == UPLOAD_FILE_WRITE) {
     if (s_otaErr.isEmpty() && Update.write(up.buf, up.currentSize) != up.currentSize)
