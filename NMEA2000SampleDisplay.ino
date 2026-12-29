@@ -128,13 +128,6 @@ static void* tlsCalloc(size_t n, size_t size) {
                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 }
 
-// A default-constructed T in PSRAM (internal RAM if there is none to be had).
-// For big objects that live for ever; there is no matching delete.
-template <typename T> static T* psramNew() {
-  void* m = heap_caps_malloc(sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  return m ? new (m) T() : new T();
-}
-
 // uiTick decodes these; loop()'s 1 Hz block feeds them to the underway
 // detector. Plain volatiles: single writer, single reader, torn floats
 // impossible on this core (32-bit aligned stores).

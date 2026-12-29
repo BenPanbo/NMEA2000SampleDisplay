@@ -71,3 +71,15 @@ inline BaseType_t gwTaskPsram(TaskFunction_t fn, const char* name, uint32_t stac
                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) return pdPASS;
   return xTaskCreatePinnedToCore(fn, name, stack, arg, prio, handle, core);     // no PSRAM to spare: as before
 }
+
+// A default-constructed T in PSRAM (internal RAM if there is none to be had).
+// For big objects that live for ever; there is no matching delete.
+//
+// In a header, not the .ino, for a reason: the Arduino IDE writes a prototype
+// for every function in the sketch file and gets templates wrong ("'T' does
+// not name a type"). Templates belong in headers in this project.
+#include <new>
+template <typename T> static T* psramNew() {
+  void* m = heap_caps_malloc(sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return m ? new (m) T() : new T();
+}
