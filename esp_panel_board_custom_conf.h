@@ -107,7 +107,18 @@
     #define ESP_PANEL_BOARD_LCD_RGB_HFP               (8)
     #define ESP_PANEL_BOARD_LCD_RGB_VPW               (4)
     #define ESP_PANEL_BOARD_LCD_RGB_VBP               (16)
-    #define ESP_PANEL_BOARD_LCD_RGB_VFP               (16)
+    // VFP was the vendor's 16. It is the pause between the last line of one
+    // frame and the driver's resync for the next (the gap is VFP + VPW lines,
+    // 51 us each: 1.0 ms at 16). In that gap the interrupt that refills the
+    // LAST bounce buffer of the frame must already have run. If it has not,
+    // esp_lcd's vsync handler restarts from buffer 0, the late refill then
+    // lands one buffer further on, and the whole frame is drawn displaced by
+    // one or two bounce buffers - the top of the screen reappearing along the
+    // bottom edge, which is what was photographed at the helm. The refill is
+    // a 32 KB copy out of PSRAM and runs most of a millisecond on its own, so
+    // 1.0 ms left almost nothing. 56 lines makes the gap 3.1 ms. The cost is
+    // refresh rate: 37.8 Hz -> 35.1 Hz.
+    #define ESP_PANEL_BOARD_LCD_RGB_VFP               (56)
 #endif
 
     #define ESP_PANEL_BOARD_LCD_RGB_PCLK_ACTIVE_NEG (1)     // 0: rising edge, 1: falling edge. Typically set to 0
