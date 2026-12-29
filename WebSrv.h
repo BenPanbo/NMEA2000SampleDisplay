@@ -102,6 +102,14 @@ static void handleStatus() {
   JsonObject net = d["net"].to<JsonObject>();
   net["sta"] = WiFi.status() == WL_CONNECTED;
   net["ip"] = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+  net["ap"] = g_apUp;
+  // Internal RAM is the scarce thing on this board; keep it where it can be
+  // read without a serial cable.
+  JsonObject mem = d["mem"].to<JsonObject>();
+  mem["free"]    = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  mem["block"]   = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  mem["minFree"] = (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  mem["psram"]   = (uint32_t)ESP.getFreePsram();
   net["rssi"] = WiFi.RSSI();
   net["hostname"] = g_settings.hostname;
   sendJson(d);

@@ -51,6 +51,7 @@ inline uint32_t s_staAttemptMs = 0;       // when the last attempt was started
 inline uint32_t s_staRetryMs   = 0;       // how long to leave it before the next
 inline uint32_t s_staDownMs    = 0;       // since when the station has had no link
 inline bool     s_wasConnected = false;
+inline uint32_t s_staUpMs      = 0;       // since when the station has had a link
 
 #define NET_RETRY_MIN_MS   15000UL
 #define NET_RETRY_MAX_MS  120000UL
@@ -384,6 +385,7 @@ inline void netTick() {
     ntpBegin();
     netWatchStart();
     s_staRetryMs = NET_RETRY_MIN_MS;
+    s_staUpMs = now;
   }
   if (!connected && s_wasConnected) {
     NETLOG("[net] STA lost\n");
@@ -399,6 +401,18 @@ inline void netTick() {
 
   uint8_t j = g_netJoin.load();
   bool joining = j == NJ_REQUESTED || j == NJ_TRYING;
+  // The access point is the way in when there is no other. Once the station
+  // has held a link for a minute and nobody is on the AP, it goes away again:
+  // it costs internal RAM this board is short of (TLS uploads were being
+  // refused for lack of it), and it is a second network with a default
+  // password in front of the firmware-update page. It comes back by the rule
+  // below if the link is lost.
+  if (g_apUp && connected && !g_settings.apAlways && now - s_staUpMs > 60000 &&
+      WiFi.softAPgetStationNum() == 0) {
+    WiFi.softAPdisconnect(true);
+    g_apUp = false;
+    NETLOG("[net] station is up - access point closed\n");
+  }
   if (g_settings.staSsid[0] && !connected && !g_apUp && now - s_staDownMs > 20000) {
     NETLOG("[net] STA not connected after 20 s - starting AP as well\n");
     netStartAp();

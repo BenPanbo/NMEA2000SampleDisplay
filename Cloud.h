@@ -179,8 +179,15 @@ static void cloudBlockId(const String& page, char* out, size_t n) {
 
 static bool cloudDo(CloudReq& q) {
   if (!cloudConfigured()) { q.code = 0; cloudErr("repository not configured", 0); return false; }
-  // mbedtls wants a few ~17 KB pieces, not one big block; below this it will fail anyway.
-  if (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 24000) { q.code = 0; cloudErr("low memory, deferred", 0); return false; }
+  // This used to demand a 24 KB internal block, because on the donor box
+  // mbedtls took its two ~17 KB record buffers from internal RAM. Here those
+  // come from PSRAM (tlsCalloc in the .ino), so that test was refusing uploads
+  // TLS could have made: on the boat, with the access point up and thirty
+  // devices on the bus, the largest internal block was 21 KB and every upload
+  // was "deferred" for ever. What is still worth protecting is the headroom
+  // WiFi and lwIP need for their own small internal allocations.
+  if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 16000 ||
+      heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 6000) { q.code = 0; cloudErr("low memory, deferred", 0); return false; }
   xSemaphoreTake(s_cloudMux, portMAX_DELAY);
   bool ok = false;
   {
